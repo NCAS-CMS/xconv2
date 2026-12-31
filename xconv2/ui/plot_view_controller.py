@@ -189,6 +189,13 @@ class PlotViewController:
         self.host.anim_stop_button.setEnabled(False)
         self.host.anim_stop_button.clicked.connect(self.on_animation_stop_clicked)
 
+        self.host.anim_finish_build_button = QPushButton("Finish build")
+        self.host.anim_finish_build_button.setToolTip(
+            "Finish the current frame and play the frames built so far."
+        )
+        self.host.anim_finish_build_button.clicked.connect(self.on_animation_finish_build_clicked)
+        self.host.anim_finish_build_button.hide()
+
         self.host.anim_export_button = QPushButton("Export")
         self.host.anim_export_button.setEnabled(False)
         self.host.anim_export_button.clicked.connect(self.on_animation_export_clicked)
@@ -203,6 +210,7 @@ class PlotViewController:
             self.host.save_go_button,
             self.host.anim_play_pause_button,
             self.host.anim_stop_button,
+            self.host.anim_finish_build_button,
             self.host.anim_export_button,
         ):
             button.setMinimumHeight(combo_height)
@@ -256,6 +264,7 @@ class PlotViewController:
         animation_export_layout.setSpacing(6)
         animation_export_layout.addWidget(self.host.anim_play_pause_button)
         animation_export_layout.addWidget(self.host.anim_stop_button)
+        animation_export_layout.addWidget(self.host.anim_finish_build_button)
         animation_export_layout.addWidget(self.host.anim_export_button)
 
         export_stack.addWidget(static_export_page)
@@ -697,6 +706,12 @@ class PlotViewController:
             handler()
             return
         self.host._show_status_message("Animation playback controls will activate when frames are available.")
+
+    def on_animation_finish_build_clicked(self) -> None:
+        """Finish building the current animation early."""
+        handler = getattr(self.host, "_on_animation_finish_build", None)
+        if callable(handler):
+            handler()
 
     def on_animation_stop_clicked(self) -> None:
         """Handle animation stop control clicks."""

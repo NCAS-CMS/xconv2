@@ -50,8 +50,13 @@ class WorkerStatusHandler:
             elapsed = self._complete_pending_worker_task(consume=True)
             if elapsed is not None:
                 display_status_text = f"Task Complete ({elapsed:.2f}s)"
+            animation_status = getattr(self._host, "_pending_animation_completion_status", None)
+            if animation_status is not None:
+                display_status_text = animation_status
+                self._host._pending_animation_completion_status = None
         elif is_error_status:
             self._complete_pending_worker_task(consume=True)
+            self._host._pending_animation_completion_status = None
 
         if self._host._suppress_stale_error_status and is_error_status and not self._host._plot_request_in_flight:
             logger.debug("Ignoring stale worker error status after field reset: %s", status_text)
@@ -392,6 +397,7 @@ class WorkerMessageRouter:
         total_frames = payload.get("total_frames")
         fps_hint = payload.get("fps_hint")
         title_template = payload.get("title_template")
+        stop_file = payload.get("stop_file")
 
         logger.info(
             "ANIM_DIAG anim_start pid=%s worker_pid=%s request_id=%s total_frames=%s",
@@ -403,7 +409,7 @@ class WorkerMessageRouter:
 
         handler = getattr(self._host, "_handle_animation_start", None)
         if callable(handler):
-            handler(request_id=request_id, session_id=session_id, total_frames=total_frames, fps_hint=fps_hint, title_template=title_template)
+            handler(request_id=request_id, session_id=session_id, total_frames=total_frames, fps_hint=fps_hint, title_template=title_template, stop_file=stop_file)
 
     def _handle_anim_frame(self, line: str) -> None:
         """Handle ANIM_FRAME: frame data during animation."""
@@ -439,6 +445,7 @@ class WorkerMessageRouter:
         request_id = str(payload.get("request_id", ""))
         session_id = payload.get("session_id")
         frames_emitted = int(payload.get("frames_emitted", 0))
+        interrupted = bool(payload.get("interrupted", False))
 
         logger.info(
             "ANIM_DIAG anim_end pid=%s worker_pid=%s request_id=%s frames_emitted=%s",
@@ -450,7 +457,7 @@ class WorkerMessageRouter:
 
         handler = getattr(self._host, "_handle_animation_end", None)
         if callable(handler):
-            handler(request_id=request_id, session_id=session_id, frames_emitted=frames_emitted)
+            handler(request_id=request_id, session_id=session_id, frames_emitted=frames_emitted, interrupted=interrupted)
 
     def _handle_anim_error(self, line: str) -> None:
         """Handle ANIM_ERROR: animation session error."""

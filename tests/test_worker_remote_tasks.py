@@ -115,6 +115,111 @@ def test_configure_animation_streaming_uses_plotted_field_as_animation_reference
     assert fake_cfp.last_con_kwargs.get("animation_reference") is plotted_field
 
 
+@pytest.mark.parametrize("finish_at", [None, 2])
+def test_animation_finish_preserves_frames_and_restores_wrappers(monkeypatch, finish_at) -> None:
+    class _FakeCFP:
+        def gopen(self, **kwargs):
+            self.on_meta = kwargs["animation_meta_callback"]
+            self.on_frame = kwargs["animation_frame_callback"]
+
+        def con(self, *_args, **_kwargs):
+            self.on_meta({"total_frames": 4})
+            for index in range(4):
+                try:
+                    self.on_frame({"frame_index": index})
+                except Exception:
+                    pytest.fail("cf-plot would swallow an ordinary callback exception")
+
+    fake_cfp = _FakeCFP()
+    original_gopen = fake_cfp.gopen
+    original_con = fake_cfp.con
+    messages = []
+    frames = []
+    stop_path = None
+
+    def send_message(kind, payload):
+        nonlocal stop_path
+        messages.append((kind, payload))
+        if kind == "ANIM_START":
+            stop_path = Path(payload["stop_file"])
+
+    def emit_frame(**kwargs):
+        frames.append(kwargs["frame_index"])
+        if len(frames) == finish_at:
+            assert stop_path is not None
+            with stop_path.open("r+b") as handle:
+                handle.write(b"1")
+
+    monkeypatch.setattr(worker, "_ensure_worker_runtime_loaded", lambda: None)
+    monkeypatch.setattr(worker, "cfp", fake_cfp, raising=False)
+    monkeypatch.setattr(worker, "send_to_gui", send_message)
+    monkeypatch.setattr(worker, "_emit_animation_frame", emit_frame)
+    monkeypatch.setattr(worker, "_resolve_animation_axis_identity_for_field", lambda _f, _a: "time")
+
+    finalize, _request_id = worker._configure_animation_streaming_for_exec()
+    try:
+        fake_cfp.gopen()
+        fake_cfp.con(object())
+    finally:
+        finalize(None)
+
+    expected_count = finish_at or 4
+    assert frames == list(range(expected_count))
+    assert [kind for kind, _payload in messages] == ["ANIM_START", "ANIM_END"]
+    assert messages[-1][1]["frames_emitted"] == expected_count
+    assert messages[-1][1]["interrupted"] is (finish_at is not None)
+    assert stop_path is not None and not stop_path.exists()
+    assert fake_cfp.gopen == original_gopen
+    assert fake_cfp.con == original_con
+
+
+def test_animation_finish_with_real_cfplot(monkeypatch) -> None:
+    worker._ensure_worker_runtime_loaded()
+    messages = []
+    stop_path = None
+    finish_requested = True
+
+    def send_message(kind, payload=None):
+        nonlocal stop_path
+        messages.append((kind, payload))
+        if kind == "ANIM_START" and finish_requested:
+            stop_path = Path(payload["stop_file"])
+            with stop_path.open("r+b") as handle:
+                handle.write(b"1")
+
+    monkeypatch.setattr(worker, "send_to_gui", send_message)
+    field = cf.example_field(2)[:3]
+    finalize, _request_id = worker._configure_animation_streaming_for_exec()
+    try:
+        worker.cfp.gopen()
+        worker.cfp.con(field, animation_axis="time", ptype=0)
+    finally:
+        finalize(None)
+        worker.plt.close("all")
+
+    frames = [payload for kind, payload in messages if kind == "ANIM_FRAME"]
+    assert len(frames) == 1
+    assert frames[0]["png_bytes"].startswith(b"\x89PNG")
+    assert messages[-1][0] == "ANIM_END"
+    assert messages[-1][1]["frames_emitted"] == 1
+    assert messages[-1][1]["interrupted"] is True
+    assert messages[0][1]["total_frames"] == 3
+    assert stop_path is not None and not stop_path.exists()
+
+    messages.clear()
+    finish_requested = False
+    finalize, _request_id = worker._configure_animation_streaming_for_exec()
+    try:
+        worker.cfp.gopen()
+        worker.cfp.con(field, animation_axis="time", ptype=0)
+    finally:
+        finalize(None)
+        worker.plt.close("all")
+    assert len([payload for kind, payload in messages if kind == "ANIM_FRAME"]) == 3
+    assert messages[-1][1]["frames_emitted"] == 3
+    assert messages[-1][1]["interrupted"] is False
+
+
 def test_emit_animation_frame_uses_tight_bbox_with_fixed_padding(monkeypatch) -> None:
     class _FakeFigure:
         def __init__(self) -> None:

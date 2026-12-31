@@ -227,6 +227,7 @@ Add these animation messages:
 - total_frames: int | None
 - fps_hint: float | None
 - title_template: str | None
+- stop_file: str  # temporary per-session early-finish request file
 - started_at: float
 
 ### ANIM_FRAME payload
@@ -244,6 +245,7 @@ Add these animation messages:
 - request_id: str
 - session_id: str
 - frames_emitted: int
+- interrupted: bool  # worker stopped the frame loop early
 - completed_at: float
 
 ### ANIM_ERROR payload
@@ -338,7 +340,10 @@ This lets GUI present replay/save choices even when not all frames are kept in m
 
 - New plot request should mark prior session as cancelled and ignore late frames by request_id.
 - Stop should be local playback stop only.
-- Cancel should optionally send worker cancel signal for active render (future enhancement).
+- While buffering, **Finish build** requests a stop at the next
+  completed frame, then plays the buffered frames. The status bar reports the
+  buffered and total frame counts, or notes when the total is unknown. The
+  worker uses a temporary per-session stop file and removes it when the task ends.
 
 ## Backpressure and sizing guidance
 

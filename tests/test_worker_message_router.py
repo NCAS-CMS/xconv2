@@ -163,6 +163,21 @@ def test_status_handler_formats_task_complete_with_elapsed_time() -> None:
     assert host.shown_statuses == [("Task Complete (2.50s)", False)]
 
 
+def test_status_handler_preserves_interrupted_animation_message_once() -> None:
+    host = _DummyStatusHost()
+    host._pending_animation_completion_status = "Animation interrupted, 2/4 frames completed."
+    handler = WorkerStatusHandler(host)
+
+    handler.handle_status_line("STATUS:Task Complete")
+    handler.handle_status_line("STATUS:Task Complete")
+
+    assert host.complete_calls == [True, True]
+    assert host.shown_statuses == [
+        ("Animation interrupted, 2/4 frames completed.", False),
+        ("Task Complete (2.50s)", False),
+    ]
+
+
 def test_status_handler_ignores_stale_error_when_not_plotting() -> None:
     host = _DummyStatusHost(_suppress_stale_error_status=True, _plot_request_in_flight=False)
     handler = WorkerStatusHandler(host)

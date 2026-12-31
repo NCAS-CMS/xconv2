@@ -11,6 +11,7 @@ import re
 import textwrap
 import time
 import resource
+import tempfile
 import uuid
 from io import BytesIO
 from pathlib import Path
@@ -80,6 +81,11 @@ class RemoteSessionEntry:
 remote_session_pool: dict[str, RemoteSessionEntry] = {}
 
 _HANDLED_TASK_EXCEPTIONS = (ValueError, IndexError)
+
+
+class _AnimationBuildFinished(BaseException):
+    """Unwind cf-plot's frame loop past its Exception-catching callback wrapper."""
+
 
 # This dictionary persists data (like 'f') between GUI commands.
 worker_globals: dict[str, Any] = {'cf': cf}
@@ -1110,6 +1116,7 @@ def _emit_animation_start(
     total_frames: int | None,
     fps_hint: float | None,
     title_template: str | None,
+    stop_file: str,
 ) -> None:
     """Notify GUI of animation session start."""
     import time
@@ -1120,6 +1127,7 @@ def _emit_animation_start(
         "total_frames": total_frames,
         "fps_hint": fps_hint,
         "title_template": title_template,
+        "stop_file": stop_file,
         "started_at": time.time(),
     }
     send_to_gui("ANIM_START", payload)
@@ -1178,7 +1186,9 @@ def _emit_animation_frame(
     )
 
 
-def _emit_animation_end(request_id: str, session_id: str | None, frames_emitted: int) -> None:
+def _emit_animation_end(
+    request_id: str, session_id: str | None, frames_emitted: int, interrupted: bool
+) -> None:
     """Notify GUI of animation session completion."""
     import time
 
@@ -1186,6 +1196,7 @@ def _emit_animation_end(request_id: str, session_id: str | None, frames_emitted:
         "request_id": request_id,
         "session_id": session_id,
         "frames_emitted": frames_emitted,
+        "interrupted": interrupted,
         "completed_at": time.time(),
     }
     send_to_gui("ANIM_END", payload)
@@ -1215,10 +1226,12 @@ def _configure_animation_streaming_for_exec() -> tuple[Callable[[str | None], No
     session_id = request_id
     original_gopen = cfp.gopen
     original_con = cfp.con
+    stop_file = tempfile.NamedTemporaryFile(prefix="xconv2-animation-", mode="w+b")
 
     state: dict[str, object] = {
         "started": False,
         "frames_emitted": 0,
+        "interrupted": False,
         "total_frames": None,
         "fps_hint": None,
         "title_template": None,
@@ -1235,6 +1248,7 @@ def _configure_animation_streaming_for_exec() -> tuple[Callable[[str | None], No
             total_frames=state["total_frames"] if isinstance(state["total_frames"], int) else None,
             fps_hint=float(state["fps_hint"]) if isinstance(state["fps_hint"], (int, float)) else None,
             title_template=str(state["title_template"]) if isinstance(state["title_template"], str) else None,
+            stop_file=stop_file.name,
         )
         state["started"] = True
 
@@ -1278,6 +1292,9 @@ def _configure_animation_streaming_for_exec() -> tuple[Callable[[str | None], No
         next_count = frame_index + 1
         if next_count > int(state["frames_emitted"]):
             state["frames_emitted"] = next_count
+        stop_file.seek(0)
+        if stop_file.read(1):
+            raise _AnimationBuildFinished()
 
     def _wrapped_gopen(*args: Any, **kwargs: Any) -> Any:
         kwargs.setdefault("animation_session_id", session_id)
@@ -1285,7 +1302,7 @@ def _configure_animation_streaming_for_exec() -> tuple[Callable[[str | None], No
         kwargs.setdefault("animation_frame_callback", _on_frame)
         return original_gopen(*args, **kwargs)
 
-    def _wrapped_con(*args: Any, **kwargs: Any) -> Any:
+    def _render_con(*args: Any, **kwargs: Any) -> Any:
         kwargs.setdefault("animation", True)
         raw_border = kwargs.pop("animation_border_px", None)
         if raw_border is not None:
@@ -1336,27 +1353,39 @@ def _configure_animation_streaming_for_exec() -> tuple[Callable[[str | None], No
             retry_args = (squeezed, *args[1:])
             return original_con(*retry_args, **kwargs)
 
+    def _wrapped_con(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return _render_con(*args, **kwargs)
+        except _AnimationBuildFinished:
+            state["interrupted"] = True
+            logger.info("Animation build finished early request_id=%s", request_id)
+            return None
+
     cfp.gopen = _wrapped_gopen
     cfp.con = _wrapped_con
 
     def _finalize(error_message: str | None = None) -> None:
         cfp.gopen = original_gopen
         cfp.con = original_con
-        if error_message is not None:
-            _emit_animation_error(
+        try:
+            if error_message is not None:
+                _emit_animation_error(
+                    request_id=request_id,
+                    session_id=session_id,
+                    frame_index=None,
+                    error_message=error_message,
+                )
+                return
+
+            _emit_start_if_needed()
+            _emit_animation_end(
                 request_id=request_id,
                 session_id=session_id,
-                frame_index=None,
-                error_message=error_message,
+                frames_emitted=int(state["frames_emitted"]),
+                interrupted=bool(state["interrupted"]),
             )
-            return
-
-        _emit_start_if_needed()
-        _emit_animation_end(
-            request_id=request_id,
-            session_id=session_id,
-            frames_emitted=int(state["frames_emitted"]),
-        )
+        finally:
+            stop_file.close()
 
     return _finalize, request_id
 

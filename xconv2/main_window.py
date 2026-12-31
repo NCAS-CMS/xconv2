@@ -173,6 +173,7 @@ class CFVMain(CFVCore):
         self._replay_session_id: str = str(uuid.uuid4())
         self._animation_session_controller = AnimationSessionController()
         self._active_animation_request_id: str | None = None
+        self._pending_animation_completion_status: str | None = None
         self._animation_playback_timer = QTimer(self)
         self._animation_playback_timer.setInterval(120)
         self._animation_playback_timer.timeout.connect(self._advance_animation_playback)
@@ -440,10 +441,12 @@ class CFVMain(CFVCore):
 
         self._active_animation_request_id = None
         self._animation_is_playing = False
+        self._pending_animation_completion_status = None
 
         play_button = getattr(self, "anim_play_pause_button", None)
         stop_button = getattr(self, "anim_stop_button", None)
         export_button = getattr(self, "anim_export_button", None)
+        finish_button = getattr(self, "anim_finish_build_button", None)
         is_animation_mode = getattr(self, "selected_plot_action", "plot") == "animation"
 
         if play_button is not None:
@@ -453,6 +456,8 @@ class CFVMain(CFVCore):
             stop_button.setEnabled(False)
         if export_button is not None:
             export_button.setEnabled(is_animation_mode)
+        if finish_button is not None:
+            finish_button.hide()
 
     def _handle_animation_start(
         self,
@@ -462,6 +467,7 @@ class CFVMain(CFVCore):
         total_frames: int | None,
         fps_hint: float | None,
         title_template: str | None,
+        stop_file: str | None,
     ) -> None:
         """Create/update session metadata when animation streaming starts."""
         session = self._animation_session_controller.get_session(request_id)
@@ -477,10 +483,37 @@ class CFVMain(CFVCore):
             parsed_fps = None
 
         session.mark_started(parsed_total, parsed_fps, title_template)
+        session.stop_file = stop_file if isinstance(stop_file, str) and stop_file else None
+        session.finish_requested = False
         self._active_animation_request_id = request_id
         self._animation_is_playing = False
         self._set_plot_loading(True, "Buffering animation frames...")
+        finish_button = getattr(self, "anim_finish_build_button", None)
+        if finish_button is not None:
+            finish_button.setEnabled(session.stop_file is not None)
+            finish_button.setVisible(session.stop_file is not None)
         self._show_status_message("Animation stream started: buffering frames...")
+
+    def _on_animation_finish_build(self) -> None:
+        """Ask the worker to finish after the current frame."""
+        session = self._current_animation_session()
+        if session is None or session.stop_file is None or session.finish_requested:
+            return
+        try:
+            with open(session.stop_file, "r+b") as stop_file:
+                stop_file.write(b"1")
+                stop_file.flush()
+        except OSError as exc:
+            logger.warning("Unable to finish animation build early: %s", exc)
+            self._show_status_message(f"Unable to finish animation build early: {exc}", is_error=True)
+            return
+
+        session.finish_requested = True
+        finish_button = getattr(self, "anim_finish_build_button", None)
+        if finish_button is not None:
+            finish_button.setEnabled(False)
+        self._set_plot_loading(True, "Finishing the current animation frame...")
+        self._show_status_message("Finishing the current animation frame...")
 
     def _handle_animation_frame(
         self,
@@ -511,6 +544,7 @@ class CFVMain(CFVCore):
         request_id: str,
         session_id: str | None,
         frames_emitted: int,
+        interrupted: bool,
     ) -> None:
         """Finalize animation buffering and enable playback controls."""
         _ = session_id
@@ -519,6 +553,7 @@ class CFVMain(CFVCore):
             return
 
         session.mark_completed()
+        session.stop_file = None
         self._plot_request_in_flight = False
         self._plot_request_expects_image = False
         self._set_plot_loading(False)
@@ -526,6 +561,9 @@ class CFVMain(CFVCore):
         if self._active_animation_request_id != request_id:
             return
 
+        finish_button = getattr(self, "anim_finish_build_button", None)
+        if finish_button is not None:
+            finish_button.hide()
         play_button = getattr(self, "anim_play_pause_button", None)
         stop_button = getattr(self, "anim_stop_button", None)
         export_button = getattr(self, "anim_export_button", None)
@@ -543,6 +581,18 @@ class CFVMain(CFVCore):
         self._show_status_message(
             f"Animation buffered: {frames_emitted} frame(s) ready (target {fps_text} fps)."
         )
+        if session.finish_requested and session.frame_count() > 0 and is_animation_mode:
+            self._on_animation_play_pause()
+        if interrupted:
+            frame_count = session.frame_count()
+            total = session.total_frames
+            if total is not None and total >= frame_count and total > 0:
+                count_text = f"{frame_count}/{total} frames completed"
+            else:
+                count_text = f"{frame_count} frames completed (total unknown)"
+            message = f"Animation interrupted, {count_text}."
+            self._pending_animation_completion_status = message
+            self._show_status_message(message)
 
     def _handle_animation_error(
         self,

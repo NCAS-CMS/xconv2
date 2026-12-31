@@ -28,7 +28,7 @@ class _DummyAnimationHost:
     worker = _DummyWorker()
 
     def _handle_animation_start(
-        self, request_id: str, session_id: str | None, total_frames: int | None, fps_hint: float | None, title_template: str | None
+        self, request_id: str, session_id: str | None, total_frames: int | None, fps_hint: float | None, title_template: str | None, stop_file: str | None
     ) -> None:
         self.received_anim_starts.append(
             {
@@ -37,6 +37,7 @@ class _DummyAnimationHost:
                 "total_frames": total_frames,
                 "fps_hint": fps_hint,
                 "title_template": title_template,
+                "stop_file": stop_file,
             }
         )
 
@@ -52,12 +53,13 @@ class _DummyAnimationHost:
             }
         )
 
-    def _handle_animation_end(self, request_id: str, session_id: str | None, frames_emitted: int) -> None:
+    def _handle_animation_end(self, request_id: str, session_id: str | None, frames_emitted: int, interrupted: bool) -> None:
         self.received_anim_ends.append(
             {
                 "request_id": request_id,
                 "session_id": session_id,
                 "frames_emitted": frames_emitted,
+                "interrupted": interrupted,
             }
         )
 
@@ -87,6 +89,7 @@ class TestAnimationMessageRouting:
             "total_frames": 10,
             "fps_hint": 12.0,
             "title_template": "{title} [{frame}]",
+            "stop_file": "/tmp/animation-stop",
             "started_at": 1234567890.0,
         }
         encoded = base64.b64encode(pickle.dumps(payload)).decode("ascii")
@@ -99,6 +102,7 @@ class TestAnimationMessageRouting:
         assert host.received_anim_starts[0]["total_frames"] == 10
         assert host.received_anim_starts[0]["fps_hint"] == 12.0
         assert host.received_anim_starts[0]["title_template"] == "{title} [{frame}]"
+        assert host.received_anim_starts[0]["stop_file"] == "/tmp/animation-stop"
 
     def test_route_anim_frame(self) -> None:
         host = _DummyAnimationHost()
@@ -132,6 +136,7 @@ class TestAnimationMessageRouting:
             "request_id": "req-123",
             "session_id": "sess-456",
             "frames_emitted": 10,
+            "interrupted": True,
             "completed_at": 1234567890.0,
         }
         encoded = base64.b64encode(pickle.dumps(payload)).decode("ascii")
@@ -142,6 +147,7 @@ class TestAnimationMessageRouting:
         assert host.received_anim_ends[0]["request_id"] == "req-123"
         assert host.received_anim_ends[0]["session_id"] == "sess-456"
         assert host.received_anim_ends[0]["frames_emitted"] == 10
+        assert host.received_anim_ends[0]["interrupted"] is True
 
     def test_route_anim_error(self) -> None:
         host = _DummyAnimationHost()
