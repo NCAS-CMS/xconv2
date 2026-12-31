@@ -183,6 +183,66 @@ def test_remote_access_read_fields_opens_s3_dataset_handles() -> None:
     assert filesystem is None
 
 
+def test_s3_handle_retains_escaped_remote_uri_and_closes() -> None:
+    from io import BytesIO
+
+    handle = BytesIO(b"data")
+    session = RemoteAccessSession(SimpleNamespace(open=lambda _path, _mode: handle))
+    opened = []
+    try:
+        session.read_fields(
+            descriptor={"protocol": "s3"},
+            datasets="bucket/a #1%.nc",
+            reader=lambda source: opened.append(source) or [],
+        )
+        assert opened[0].url == "s3://bucket/a%20%231%25.nc"
+        assert opened[0].read() == b"data"
+    finally:
+        session.close()
+    assert handle.closed
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["cold", "warm"])
+def test_s3_cfa_file_opens_with_cold_or_cached_handle(tmp_path, cached) -> None:
+    import cf
+    import numpy as np
+
+    fragment = tmp_path / "fragment.nc"
+    aggregate = tmp_path / "aggregate.nc"
+    source = cf.example_field(0)
+    cf.write(source, str(fragment))
+    field = cf.read(str(fragment), cfa_write="field")[0]
+    cf.write(field, str(aggregate), cfa={"constructs": "field", "uri": "absolute"})
+
+    class _RemoteFile:
+        def __init__(self, handle):
+            self.handle = handle
+            self.path = "bucket/group/aggregate.nc"
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+    class _Filesystem:
+        def open(self, path, mode):
+            assert path == "bucket/group/aggregate.nc"
+            handle = aggregate.open(mode)
+            return handle if cached else _RemoteFile(handle)
+
+    session = RemoteAccessSession(_Filesystem())
+    try:
+        fields = session.read_fields(
+            descriptor={"protocol": "s3"},
+            datasets="bucket/group/aggregate.nc",
+            reader=cf.read,
+        )
+        assert len(fields) == 1
+        np.testing.assert_array_equal(fields[0].array, source.array)
+        assert len(session.last_read_warnings) == 1
+        assert "CFA fragments" in session.last_read_warnings[0]
+    finally:
+        session.close()
+
+
 def test_remote_access_read_fields_passes_s3_zarr_mapper_to_reader_without_opening_handles() -> None:
     calls: list[object] = []
 

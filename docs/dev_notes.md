@@ -51,6 +51,14 @@ normally so a broken installation fails visibly. MinIO-style `~/.mc/config.json`
 credential files remain supported for compatibility with existing S3 settings;
 this file format does not require a MinIO server.
 
+#### Remote CFA data
+
+For S3-hosted CFA aggregation files, the remote file handle retains its
+original S3 URI even when the file is served from disk cache. Fragment files
+are opened separately by the CF reader: xconv2's configured S3 endpoint,
+credentials and disk cache are not applied to those reads. The application
+warns when opening a CFA file with URI fragments.
+
 #### Field Selection Defaults
 
 Source-tinted field rows use explicit black text on their light backgrounds,

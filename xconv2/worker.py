@@ -920,14 +920,14 @@ def _handle_control_task(task_kind: str, task_payload: dict[str, Any] | None) ->
         else:
             worker_globals["f"] = fields
             send_to_gui("METADATA", cf_interface.field_info(fields))
-        send_to_gui(
-            "REMOTE_OPEN_RESULT",
-            {
-                "session_id": session_id,
-                "uri": uri,
-                "ok": True,
-            },
-        )
+        open_result = {
+            "session_id": session_id,
+            "uri": uri,
+            "ok": True,
+        }
+        if entry.session.last_read_warnings:
+            open_result["warning"] = "\n".join(entry.session.last_read_warnings)
+        send_to_gui("REMOTE_OPEN_RESULT", open_result)
         _send_remote_status(
             "ready",
             session_id=session_id,

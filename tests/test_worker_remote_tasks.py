@@ -390,6 +390,42 @@ def test_read_remote_fields_uses_filesystem_keyword(tmp_path: Path) -> None:
     assert fake_fs.open_calls == [("/data/file.nc", "rb")]
 
 
+def test_remote_open_reports_cfa_fragment_access_warning(tmp_path: Path, monkeypatch) -> None:
+    fragment = tmp_path / "fragment.nc"
+    aggregate = tmp_path / "aggregate.nc"
+    cf.write(cf.example_field(0), str(fragment))
+    field = cf.read(str(fragment), cfa_write="field")[0]
+    cf.write(field, str(aggregate), cfa={"constructs": "field", "uri": "absolute"})
+    fake_fs = _FakeFilesystem(aggregate.read_bytes())
+    descriptor = {"protocol": "s3"}
+    entry = worker.RemoteSessionEntry(
+        session_id="session-1",
+        descriptor_hash="hash-1",
+        descriptor=descriptor,
+        filesystem=fake_fs,
+    )
+    messages = []
+    monkeypatch.setattr(worker, "_prepare_remote_session", lambda **_kwargs: entry)
+    monkeypatch.setattr(worker, "send_to_gui", lambda prefix, data=None: messages.append((prefix, data)))
+    monkeypatch.setattr(worker, "worker_globals", {})
+    try:
+        worker._handle_control_task(
+            "REMOTE_OPEN",
+            {
+                "session_id": "session-1",
+                "descriptor_hash": "hash-1",
+                "descriptor": descriptor,
+                "uri": "s3://bucket/aggregate.nc",
+                "path": "bucket/aggregate.nc",
+            },
+        )
+        result = next(data for prefix, data in messages if prefix == "REMOTE_OPEN_RESULT")
+        assert result["ok"] is True
+        assert "CFA fragments" in result["warning"]
+    finally:
+        entry.session.close()
+
+
 def test_read_remote_fields_supports_multiple_paths(tmp_path: Path) -> None:
     fake_fs = _FakeFilesystem(payload=_build_example_netcdf_bytes(tmp_path))
     entry = worker.RemoteSessionEntry(

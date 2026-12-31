@@ -226,6 +226,13 @@ class WorkerMessageRouter:
                         refresh_menu()
                     self._host._set_window_title_for_file(uri)
                 self._host._show_status_message(f"Loaded remote file: {uri}")
+            warning = payload.get("warning")
+            if isinstance(warning, str) and warning:
+                show_warning = getattr(self._host, "_show_remote_open_warning", None)
+                if callable(show_warning):
+                    show_warning(warning)
+                else:
+                    logger.warning("%s", warning)
         else:
             error = str(payload.get("error") or "Remote open failed")
             self._host._show_status_message(error, is_error=True)

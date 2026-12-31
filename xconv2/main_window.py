@@ -725,6 +725,10 @@ class CFVMain(CFVCore):
 
         self._show_status_message("Animation playback stopped.")
 
+    def _show_remote_open_warning(self, message: str) -> None:
+        """Explain limitations of a remotely opened dataset."""
+        QMessageBox.warning(self, "Remote data warning", message)
+
     def handle_worker_output(self) -> None:
         """Process worker stdout messages and route updates to UI."""
         router = getattr(self, "_worker_output_router", None)
