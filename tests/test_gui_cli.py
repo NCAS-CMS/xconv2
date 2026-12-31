@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+
+import pytest
+
+from xconv2 import __version__, gui
 from xconv2.gui import _launch_paths_from_argv, _open_paths_from_cli
 
 
@@ -33,6 +40,48 @@ def test_launch_paths_from_argv_expands_user_home() -> None:
     assert paths[0].startswith("/")
     assert paths[0].endswith("demo.nc")
     assert paths[1] == "a.nc"
+
+
+@pytest.mark.parametrize(
+    ("option", "expected"),
+    [("-h", "usage: xconv2"), ("--help", "usage: xconv2"), ("--version", f"xconv2 {__version__}")],
+)
+def test_terminal_options_exit_before_gui_startup(monkeypatch, capsys, option, expected) -> None:
+    monkeypatch.setattr(gui.sys, "argv", ["xconv2", option])
+
+    def unexpected_startup():
+        pytest.fail("Terminal-only options must not start the GUI")
+
+    monkeypatch.setattr(gui, "configure_logging", unexpected_startup)
+    with pytest.raises(SystemExit) as exc:
+        gui.main()
+
+    assert exc.value.code == 0
+    assert expected in capsys.readouterr().out
+
+
+def test_launch_paths_can_include_option_like_filename() -> None:
+    assert _launch_paths_from_argv(["--", "--help"]) == ["--help"]
+    assert _launch_paths_from_argv(["first.nc", "-other.nc", "second.nc"]) == [
+        "first.nc", "-other.nc", "second.nc"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("option", "expected"),
+    [("--help", "usage: xconv2"), ("--version", f"xconv2 {__version__}")],
+)
+def test_terminal_options_from_command_line(option, expected) -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "xconv2.gui", option],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert expected in result.stdout
 
 
 def test_open_paths_from_cli_single_file() -> None:

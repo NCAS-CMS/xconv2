@@ -5,6 +5,7 @@
 - `main_window.py`: worker request/response responsibilities
 """
 
+import argparse
 import logging
 import sys
 from pathlib import Path
@@ -25,9 +26,18 @@ __all__ = ["CFVCore", "CFVMain", "main"]
 
 def _launch_paths_from_argv(argv: Sequence[str]) -> list[str]:
     """Return normalized positional file paths from CLI arguments."""
-    if not argv:
-        return []
-    return [str(Path(arg).expanduser()) for arg in argv]
+    parser = argparse.ArgumentParser(
+        prog="xconv2",
+        usage="%(prog)s [options] [FILE ...]",
+        description="Open local data files in xconv2.",
+        epilog="Use -- before filenames that match a command-line option.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--version", action="version", version=f"xconv2 {__version__}")
+    _, paths = parser.parse_known_args(argv)
+    if "--" in paths:
+        paths.remove("--")
+    return [str(Path(arg).expanduser()) for arg in paths]
 
 
 def _open_paths_from_cli(window: CFVMain, file_paths: Sequence[str]) -> None:

@@ -33,6 +33,11 @@ pip install xconv2
 
 and then you should have `xconv2` available on your command line in that environment.  You could of course pip install into your own environment, but you will need to ensure it has cartopy and udunits2 in it (both via conda or mamba).
 
+Run `xconv2 [FILE ...]` to launch the viewer, optionally opening one or more
+local files. Use `xconv2 --help` for command-line help or `xconv2 --version`
+to print the installed version without starting the GUI. To open a file named
+like an option, put `--` before it (for example, `xconv2 -- --help`).
+
 ### Conda Environments
 
 - `environment.yml`: base development/runtime environment.
