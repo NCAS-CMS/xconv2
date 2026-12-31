@@ -13,6 +13,7 @@ import pytest
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QStyle, QWidget
+from shiboken6 import delete
 
 from xconv2.cache_utils import prune_disk_cache
 from xconv2.main_window import CFVMain
@@ -1738,6 +1739,40 @@ def test_plot_ops_animation_merges_animation_options_into_contour_options() -> N
     assert host.captured_plot_options.get("frame_border_px") == 22
     assert host.captured_plot_options.get("trim_frame_whitespace") is False
     assert host.captured_plot_options.get("max_frames") == 40
+
+
+def test_plot_callbacks_are_cancelled_when_plot_widget_is_deleted(monkeypatch) -> None:
+    app = QApplication.instance() or QApplication([])
+    host = QWidget()
+    controller = PlotViewController(host)
+    container = controller.create_plot_area()
+    calls = []
+    monkeypatch.setattr(controller, "set_plot_action_options", lambda **_kwargs: None)
+    monkeypatch.setattr(controller, "set_plot_loading", lambda *_args: None)
+    monkeypatch.setattr(controller, "refresh_plot_pixmap", lambda: None)
+    monkeypatch.setattr(controller, "fit_window_to_plot_aspect", lambda: calls.append("fit"))
+    monkeypatch.setattr(controller, "_apply_window_width_for_info_panel", lambda visible: calls.append(visible))
+
+    image = QPixmap(2, 2)
+    image.fill(Qt.red)
+    data = QByteArray()
+    buffer = QBuffer(data)
+    assert buffer.open(QIODevice.WriteOnly)
+    assert image.save(buffer, "PNG")
+    buffer.close()
+
+    controller.set_plot_image(bytes(data))
+    controller.adjust_window_width_for_info_panel(False)
+    app.processEvents()
+    assert calls == ["fit", False]
+
+    calls.clear()
+    controller.set_plot_image(bytes(data))
+    controller.adjust_window_width_for_info_panel(False)
+    delete(container)
+    app.processEvents()
+    assert calls == []
+    host.close()
 
 
 def test_finish_animation_button_remains_visible_after_frame(tmp_path: Path) -> None:

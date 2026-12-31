@@ -69,19 +69,31 @@ def test_launch_paths_can_include_option_like_filename() -> None:
 
 @pytest.mark.parametrize(
     ("option", "expected"),
-    [("--help", "usage: xconv2"), ("--version", f"xconv2 {__version__}")],
+    [("--help", "usage: xconv2"), ("--version", None)],
 )
 def test_terminal_options_from_command_line(option, expected) -> None:
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
     result = subprocess.run(
         [sys.executable, "-m", "xconv2.gui", option],
         capture_output=True,
         text=True,
         timeout=15,
-        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        env=env,
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert expected in result.stdout
+    if expected is None:
+        version = subprocess.run(
+            [sys.executable, "-c", "from xconv2 import __version__; print(__version__)"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+            check=True,
+        )
+        assert result.stdout.strip() == f"xconv2 {version.stdout.strip()}"
+    else:
+        assert expected in result.stdout
 
 
 def test_open_paths_from_cli_single_file() -> None:

@@ -501,11 +501,14 @@ class PlotViewController:
         )
         self.set_plot_loading(False)
         self.refresh_plot_pixmap()
-        QTimer.singleShot(0, self.fit_window_to_plot_aspect)
+        QTimer.singleShot(0, self.host.plot_frame, self.fit_window_to_plot_aspect)
 
     def adjust_window_width_for_info_panel(self, info_panel_visible: bool) -> None:
         """Re-fit window geometry to current plot aspect after layout toggles."""
-        QTimer.singleShot(0, lambda: self._apply_window_width_for_info_panel(info_panel_visible))
+        QTimer.singleShot(
+            0, self.host.plot_frame,
+            lambda: self._apply_window_width_for_info_panel(info_panel_visible),
+        )
 
     @staticmethod
     def _compute_target_window_width(
