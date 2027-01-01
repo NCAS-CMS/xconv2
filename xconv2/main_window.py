@@ -173,6 +173,7 @@ class CFVMain(CFVCore):
         self._replay_session_id: str = str(uuid.uuid4())
         self._animation_session_controller = AnimationSessionController()
         self._active_animation_request_id: str | None = None
+        self._pending_animation_completion_status: str | None = None
         self._animation_playback_timer = QTimer(self)
         self._animation_playback_timer.setInterval(120)
         self._animation_playback_timer.timeout.connect(self._advance_animation_playback)
@@ -440,10 +441,12 @@ class CFVMain(CFVCore):
 
         self._active_animation_request_id = None
         self._animation_is_playing = False
+        self._pending_animation_completion_status = None
 
         play_button = getattr(self, "anim_play_pause_button", None)
         stop_button = getattr(self, "anim_stop_button", None)
         export_button = getattr(self, "anim_export_button", None)
+        finish_button = getattr(self, "anim_finish_build_button", None)
         is_animation_mode = getattr(self, "selected_plot_action", "plot") == "animation"
 
         if play_button is not None:
@@ -453,6 +456,8 @@ class CFVMain(CFVCore):
             stop_button.setEnabled(False)
         if export_button is not None:
             export_button.setEnabled(is_animation_mode)
+        if finish_button is not None:
+            finish_button.hide()
 
     def _handle_animation_start(
         self,
@@ -462,6 +467,7 @@ class CFVMain(CFVCore):
         total_frames: int | None,
         fps_hint: float | None,
         title_template: str | None,
+        stop_file: str | None,
     ) -> None:
         """Create/update session metadata when animation streaming starts."""
         session = self._animation_session_controller.get_session(request_id)
@@ -477,10 +483,37 @@ class CFVMain(CFVCore):
             parsed_fps = None
 
         session.mark_started(parsed_total, parsed_fps, title_template)
+        session.stop_file = stop_file if isinstance(stop_file, str) and stop_file else None
+        session.finish_requested = False
         self._active_animation_request_id = request_id
         self._animation_is_playing = False
         self._set_plot_loading(True, "Buffering animation frames...")
+        finish_button = getattr(self, "anim_finish_build_button", None)
+        if finish_button is not None:
+            finish_button.setEnabled(session.stop_file is not None)
+            finish_button.setVisible(session.stop_file is not None)
         self._show_status_message("Animation stream started: buffering frames...")
+
+    def _on_animation_finish_build(self) -> None:
+        """Ask the worker to finish after the current frame."""
+        session = self._current_animation_session()
+        if session is None or session.stop_file is None or session.finish_requested:
+            return
+        try:
+            with open(session.stop_file, "r+b") as stop_file:
+                stop_file.write(b"1")
+                stop_file.flush()
+        except OSError as exc:
+            logger.warning("Unable to finish animation build early: %s", exc)
+            self._show_status_message(f"Unable to finish animation build early: {exc}", is_error=True)
+            return
+
+        session.finish_requested = True
+        finish_button = getattr(self, "anim_finish_build_button", None)
+        if finish_button is not None:
+            finish_button.setEnabled(False)
+        self._set_plot_loading(True, "Finishing the current animation frame...")
+        self._show_status_message("Finishing the current animation frame...")
 
     def _handle_animation_frame(
         self,
@@ -511,6 +544,7 @@ class CFVMain(CFVCore):
         request_id: str,
         session_id: str | None,
         frames_emitted: int,
+        interrupted: bool,
     ) -> None:
         """Finalize animation buffering and enable playback controls."""
         _ = session_id
@@ -519,6 +553,7 @@ class CFVMain(CFVCore):
             return
 
         session.mark_completed()
+        session.stop_file = None
         self._plot_request_in_flight = False
         self._plot_request_expects_image = False
         self._set_plot_loading(False)
@@ -526,6 +561,9 @@ class CFVMain(CFVCore):
         if self._active_animation_request_id != request_id:
             return
 
+        finish_button = getattr(self, "anim_finish_build_button", None)
+        if finish_button is not None:
+            finish_button.hide()
         play_button = getattr(self, "anim_play_pause_button", None)
         stop_button = getattr(self, "anim_stop_button", None)
         export_button = getattr(self, "anim_export_button", None)
@@ -543,6 +581,18 @@ class CFVMain(CFVCore):
         self._show_status_message(
             f"Animation buffered: {frames_emitted} frame(s) ready (target {fps_text} fps)."
         )
+        if session.finish_requested and session.frame_count() > 0 and is_animation_mode:
+            self._on_animation_play_pause()
+        if interrupted:
+            frame_count = session.frame_count()
+            total = session.total_frames
+            if total is not None and total >= frame_count and total > 0:
+                count_text = f"{frame_count}/{total} frames completed"
+            else:
+                count_text = f"{frame_count} frames completed (total unknown)"
+            message = f"Animation interrupted, {count_text}."
+            self._pending_animation_completion_status = message
+            self._show_status_message(message)
 
     def _handle_animation_error(
         self,
@@ -674,6 +724,10 @@ class CFVMain(CFVCore):
             stop_button.setEnabled(False)
 
         self._show_status_message("Animation playback stopped.")
+
+    def _show_remote_open_warning(self, message: str) -> None:
+        """Explain limitations of a remotely opened dataset."""
+        QMessageBox.warning(self, "Remote data warning", message)
 
     def handle_worker_output(self) -> None:
         """Process worker stdout messages and route updates to UI."""
@@ -1213,57 +1267,62 @@ class CFVMain(CFVCore):
     def _is_remote_source_uri(uri: str) -> bool:
         return _replay_ops.is_remote_source_uri(uri)
 
-    def _open_remote_uri_for_replay_sync(self, uri: str) -> None:
+    def _open_remote_uri_sync(self, uri: str, *, timeout_ms: int | None = 15000) -> bool:
         """Open one remote URI via the normal remote-control path and wait for REMOTE_OPEN_RESULT."""
         canonical_uri = CFVCore._canonical_remote_uri(uri)
+        if not self._is_remote_source_uri(canonical_uri):
+            raise ValueError(f"Unsupported URI protocol: {urlparse(canonical_uri).scheme}")
         config, remote_path, host_alias, unknown_host = self._resolve_remote_uri(canonical_uri)
-        if unknown_host or config is None:
-            raise ValueError(f"Replay could not resolve remote source URI: {canonical_uri}")
+        if unknown_host:
+            raise ValueError(f"Could not resolve remote source URI: {canonical_uri}")
+        if config is None:
+            return False
 
         self._pending_remote_open_result = None
+        self._pending_metadata_source = None
         self._pending_remote_open_loop = QEventLoop()
         open_loop = self._pending_remote_open_loop
 
         timeout = QTimer(self)
         timeout.setSingleShot(True)
         timeout.timeout.connect(open_loop.quit)
-        timeout.start(15000)
-
-        before_prepare_failure = str(getattr(self, "_pending_prepare_failure_message", "") or "")
-        self._open_remote_uri_direct(
-            uri=canonical_uri,
-            remote_path=remote_path,
-            config=config,
-            host_alias=host_alias,
-        )
-        after_prepare_failure = str(getattr(self, "_pending_prepare_failure_message", "") or "")
-        if after_prepare_failure and after_prepare_failure != before_prepare_failure:
+        if timeout_ms is not None:
+            timeout.start(timeout_ms)
+        self.worker.finished.connect(open_loop.quit)
+        try:
+            before_prepare_failure = str(getattr(self, "_pending_prepare_failure_message", "") or "")
+            self._open_remote_uri_direct(
+                uri=canonical_uri,
+                remote_path=remote_path,
+                config=config,
+                host_alias=host_alias,
+            )
+            after_prepare_failure = str(getattr(self, "_pending_prepare_failure_message", "") or "")
+            if after_prepare_failure and after_prepare_failure != before_prepare_failure:
+                raise ValueError(f"Remote open failed for {canonical_uri}: {after_prepare_failure}")
+            if self._pending_remote_open_result is None and self._pending_metadata_source != canonical_uri:
+                raise ValueError(f"Remote open was not started for {canonical_uri}")
+            if self._pending_remote_open_result is None and self._pending_remote_open_loop is not None:
+                open_loop.exec()
+        finally:
             self._pending_remote_open_loop = None
             timeout.stop()
-            raise ValueError(f"Replay remote preload failed for {canonical_uri}: {after_prepare_failure}")
-
-        if self._pending_remote_open_result is None and self._pending_remote_open_loop is not None:
-            open_loop.exec()
+            self.worker.finished.disconnect(open_loop.quit)
 
         timed_out = not bool(self._pending_remote_open_result)
-        if timeout.isActive():
-            timeout.stop()
-        self._pending_remote_open_loop = None
-
         payload = self._pending_remote_open_result
         self._pending_remote_open_result = None
         if timed_out or not isinstance(payload, dict):
-            raise ValueError(f"Replay remote preload timed out for source: {canonical_uri}")
+            raise ValueError(f"Remote open did not complete for source: {canonical_uri}")
         if not bool(payload.get("ok")):
             error = str(payload.get("error") or "Remote open failed")
-            raise ValueError(f"Replay remote preload failed for {canonical_uri}: {error}")
+            raise ValueError(f"Remote open failed for {canonical_uri}: {error}")
+        return True
 
-    def _load_local_source_for_replay_sync(self, file_path: str, *, append: bool) -> None:
+    def _load_local_source_sync(
+        self, file_path: str, *, append: bool, timeout_ms: int | None = 15000,
+    ) -> None:
         """Load one local source via worker and wait for METADATA response."""
-        loader = getattr(self, "_load_selected_file", None)
-        if not callable(loader):
-            return
-
         self._pending_metadata_received = False
         self._pending_metadata_error = ""
         self._pending_metadata_loop = QEventLoop()
@@ -1272,22 +1331,23 @@ class CFVMain(CFVCore):
         timeout = QTimer(self)
         timeout.setSingleShot(True)
         timeout.timeout.connect(metadata_loop.quit)
-        timeout.start(15000)
-
-        loader(file_path, clear_existing=False, append_metadata=append)
-
-        if self._pending_metadata_loop is not None:
-            metadata_loop.exec()
+        if timeout_ms is not None:
+            timeout.start(timeout_ms)
+        self.worker.finished.connect(metadata_loop.quit)
+        try:
+            self._load_selected_file(file_path, clear_existing=False, append_metadata=append)
+            if self._pending_metadata_loop is not None:
+                metadata_loop.exec()
+        finally:
+            self._pending_metadata_loop = None
+            timeout.stop()
+            self.worker.finished.disconnect(metadata_loop.quit)
 
         timed_out = not self._pending_metadata_received and not bool(self._pending_metadata_error)
-        if timeout.isActive():
-            timeout.stop()
-        self._pending_metadata_loop = None
-
         if self._pending_metadata_error:
-            raise ValueError(f"Replay local preload failed for {file_path}: {self._pending_metadata_error}")
+            raise ValueError(f"Local open failed for {file_path}: {self._pending_metadata_error}")
         if timed_out:
-            raise ValueError(f"Replay local preload timed out for source: {file_path}")
+            raise ValueError(f"Local open did not complete for source: {file_path}")
 
     def _field_reference_for_index(self, index: int) -> dict[str, object] | None:
         """Build a stable field reference for one current list index."""

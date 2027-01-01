@@ -38,6 +38,8 @@ class AnimationSession:
     error_message: str | None = None
     started_at: float | None = None
     completed_at: float | None = None
+    stop_file: str | None = None
+    finish_requested: bool = False
 
     def add_frame(self, png_bytes: bytes) -> None:
         """Append a frame to the buffer."""

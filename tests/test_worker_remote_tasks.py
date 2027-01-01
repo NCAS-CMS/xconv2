@@ -115,6 +115,111 @@ def test_configure_animation_streaming_uses_plotted_field_as_animation_reference
     assert fake_cfp.last_con_kwargs.get("animation_reference") is plotted_field
 
 
+@pytest.mark.parametrize("finish_at", [None, 2])
+def test_animation_finish_preserves_frames_and_restores_wrappers(monkeypatch, finish_at) -> None:
+    class _FakeCFP:
+        def gopen(self, **kwargs):
+            self.on_meta = kwargs["animation_meta_callback"]
+            self.on_frame = kwargs["animation_frame_callback"]
+
+        def con(self, *_args, **_kwargs):
+            self.on_meta({"total_frames": 4})
+            for index in range(4):
+                try:
+                    self.on_frame({"frame_index": index})
+                except Exception:
+                    pytest.fail("cf-plot would swallow an ordinary callback exception")
+
+    fake_cfp = _FakeCFP()
+    original_gopen = fake_cfp.gopen
+    original_con = fake_cfp.con
+    messages = []
+    frames = []
+    stop_path = None
+
+    def send_message(kind, payload):
+        nonlocal stop_path
+        messages.append((kind, payload))
+        if kind == "ANIM_START":
+            stop_path = Path(payload["stop_file"])
+
+    def emit_frame(**kwargs):
+        frames.append(kwargs["frame_index"])
+        if len(frames) == finish_at:
+            assert stop_path is not None
+            with stop_path.open("r+b") as handle:
+                handle.write(b"1")
+
+    monkeypatch.setattr(worker, "_ensure_worker_runtime_loaded", lambda: None)
+    monkeypatch.setattr(worker, "cfp", fake_cfp, raising=False)
+    monkeypatch.setattr(worker, "send_to_gui", send_message)
+    monkeypatch.setattr(worker, "_emit_animation_frame", emit_frame)
+    monkeypatch.setattr(worker, "_resolve_animation_axis_identity_for_field", lambda _f, _a: "time")
+
+    finalize, _request_id = worker._configure_animation_streaming_for_exec()
+    try:
+        fake_cfp.gopen()
+        fake_cfp.con(object())
+    finally:
+        finalize(None)
+
+    expected_count = finish_at or 4
+    assert frames == list(range(expected_count))
+    assert [kind for kind, _payload in messages] == ["ANIM_START", "ANIM_END"]
+    assert messages[-1][1]["frames_emitted"] == expected_count
+    assert messages[-1][1]["interrupted"] is (finish_at is not None)
+    assert stop_path is not None and not stop_path.exists()
+    assert fake_cfp.gopen == original_gopen
+    assert fake_cfp.con == original_con
+
+
+def test_animation_finish_with_real_cfplot(monkeypatch) -> None:
+    worker._ensure_worker_runtime_loaded()
+    messages = []
+    stop_path = None
+    finish_requested = True
+
+    def send_message(kind, payload=None):
+        nonlocal stop_path
+        messages.append((kind, payload))
+        if kind == "ANIM_START" and finish_requested:
+            stop_path = Path(payload["stop_file"])
+            with stop_path.open("r+b") as handle:
+                handle.write(b"1")
+
+    monkeypatch.setattr(worker, "send_to_gui", send_message)
+    field = cf.example_field(2)[:3]
+    finalize, _request_id = worker._configure_animation_streaming_for_exec()
+    try:
+        worker.cfp.gopen()
+        worker.cfp.con(field, animation_axis="time", ptype=0)
+    finally:
+        finalize(None)
+        worker.plt.close("all")
+
+    frames = [payload for kind, payload in messages if kind == "ANIM_FRAME"]
+    assert len(frames) == 1
+    assert frames[0]["png_bytes"].startswith(b"\x89PNG")
+    assert messages[-1][0] == "ANIM_END"
+    assert messages[-1][1]["frames_emitted"] == 1
+    assert messages[-1][1]["interrupted"] is True
+    assert messages[0][1]["total_frames"] == 3
+    assert stop_path is not None and not stop_path.exists()
+
+    messages.clear()
+    finish_requested = False
+    finalize, _request_id = worker._configure_animation_streaming_for_exec()
+    try:
+        worker.cfp.gopen()
+        worker.cfp.con(field, animation_axis="time", ptype=0)
+    finally:
+        finalize(None)
+        worker.plt.close("all")
+    assert len([payload for kind, payload in messages if kind == "ANIM_FRAME"]) == 3
+    assert messages[-1][1]["frames_emitted"] == 3
+    assert messages[-1][1]["interrupted"] is False
+
+
 def test_emit_animation_frame_uses_tight_bbox_with_fixed_padding(monkeypatch) -> None:
     class _FakeFigure:
         def __init__(self) -> None:
@@ -283,6 +388,101 @@ def test_read_remote_fields_uses_filesystem_keyword(tmp_path: Path) -> None:
     assert len(fields) == 1
     assert hasattr(fields[0], "identity")
     assert fake_fs.open_calls == [("/data/file.nc", "rb")]
+
+
+def test_remote_append_keeps_previous_field_readable(tmp_path: Path, monkeypatch) -> None:
+    import xconv2.cf_interface as cf_interface
+
+    class _TrackingFilesystem(_FakeFilesystem):
+        def __init__(self, payload: bytes) -> None:
+            super().__init__(payload)
+            self.handles = []
+
+        def open(self, path: str, mode: str):
+            handle = super().open(path, mode)
+            self.handles.append(handle)
+            return handle
+
+    filesystem = _TrackingFilesystem(_build_example_netcdf_bytes(tmp_path))
+    entry = worker.RemoteSessionEntry(
+        session_id="session", descriptor_hash="hash",
+        descriptor={"protocol": "sftp"}, filesystem=filesystem,
+    )
+    monkeypatch.setattr(worker, "_prepare_remote_session", lambda **_kwargs: entry)
+    monkeypatch.setattr(worker, "_ensure_worker_runtime_loaded", lambda: None)
+    monkeypatch.setattr(worker, "cf_interface", cf_interface, raising=False)
+    monkeypatch.setattr(worker, "send_to_gui", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(worker, "worker_globals", {})
+    payload = {
+        "session_id": "session", "descriptor_hash": "hash",
+        "descriptor": {"protocol": "sftp"},
+    }
+    try:
+        worker._handle_control_task("REMOTE_OPEN", {**payload, "uri": "ssh://host/one.nc", "path": "one.nc"})
+        worker._handle_control_task(
+            "REMOTE_OPEN",
+            {**payload, "uri": "ssh://host/two.nc", "path": "two.nc", "append": True},
+        )
+        assert len(worker.worker_globals["f"]) == 2
+        assert not filesystem.handles[0].closed
+        assert worker.worker_globals["f"][0].array.shape == cf.example_field(0).shape
+    finally:
+        entry.session.close()
+
+
+def test_session_cleanup_retains_live_remote_fields(monkeypatch) -> None:
+    import time
+    import weakref
+
+    field = cf.example_field(0)
+    entry = worker.RemoteSessionEntry(
+        session_id="session", descriptor_hash="hash",
+        descriptor={"protocol": "sftp"}, filesystem=_FakeFilesystem(),
+    )
+    entry.field_refs.append(weakref.ref(field))
+    entry.last_used = time.monotonic() - worker.REMOTE_SESSION_TTL_SECONDS - 1
+    monkeypatch.setattr(worker, "remote_session_pool", {"hash": entry})
+    worker._cleanup_remote_session_pool()
+    assert worker.remote_session_pool["hash"] is entry
+    del field
+    worker._cleanup_remote_session_pool()
+    assert "hash" not in worker.remote_session_pool
+
+
+def test_remote_open_reports_cfa_fragment_access_warning(tmp_path: Path, monkeypatch) -> None:
+    fragment = tmp_path / "fragment.nc"
+    aggregate = tmp_path / "aggregate.nc"
+    cf.write(cf.example_field(0), str(fragment))
+    field = cf.read(str(fragment), cfa_write="field")[0]
+    cf.write(field, str(aggregate), cfa={"constructs": "field", "uri": "absolute"})
+    fake_fs = _FakeFilesystem(aggregate.read_bytes())
+    descriptor = {"protocol": "s3"}
+    entry = worker.RemoteSessionEntry(
+        session_id="session-1",
+        descriptor_hash="hash-1",
+        descriptor=descriptor,
+        filesystem=fake_fs,
+    )
+    messages = []
+    monkeypatch.setattr(worker, "_prepare_remote_session", lambda **_kwargs: entry)
+    monkeypatch.setattr(worker, "send_to_gui", lambda prefix, data=None: messages.append((prefix, data)))
+    monkeypatch.setattr(worker, "worker_globals", {})
+    try:
+        worker._handle_control_task(
+            "REMOTE_OPEN",
+            {
+                "session_id": "session-1",
+                "descriptor_hash": "hash-1",
+                "descriptor": descriptor,
+                "uri": "s3://bucket/aggregate.nc",
+                "path": "bucket/aggregate.nc",
+            },
+        )
+        result = next(data for prefix, data in messages if prefix == "REMOTE_OPEN_RESULT")
+        assert result["ok"] is True
+        assert "CFA fragments" in result["warning"]
+    finally:
+        entry.session.close()
 
 
 def test_read_remote_fields_supports_multiple_paths(tmp_path: Path) -> None:

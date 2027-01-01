@@ -181,6 +181,7 @@ class TestAnimationEnd:
             session_id="sess-123",
             frames_emitted=10,
             completed_at=now,
+            interrupted=True,
         )
 
         data = end.to_dict()
@@ -189,6 +190,8 @@ class TestAnimationEnd:
         assert data["session_id"] == "sess-123"
         assert data["frames_emitted"] == 10
         assert data["completed_at"] == now
+        assert data["interrupted"] is True
+        assert AnimationEnd.from_dict(data).interrupted is True
 
 
 class TestAnimationError:

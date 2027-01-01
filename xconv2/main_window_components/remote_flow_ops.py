@@ -5,7 +5,69 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlsplit
+
+
+def _matching_http_base_path(uri: str, base_url: str) -> str | None:
+    """Return a matching HTTP base path, respecting origin and path boundaries."""
+    parsed = urlsplit(uri)
+    base = urlsplit(base_url)
+    scheme = parsed.scheme.lower()
+    if (
+        scheme not in {"http", "https"}
+        or base.scheme.lower() != scheme
+        or not parsed.hostname
+        or parsed.hostname != base.hostname
+        or parsed.username is not None
+        or base.username is not None
+        or base.query
+        or base.fragment
+    ):
+        return None
+    try:
+        default_port = 443 if scheme == "https" else 80
+        parsed_port = parsed.port if parsed.port is not None else default_port
+        base_port = base.port if base.port is not None else default_port
+        if parsed_port != base_port:
+            return None
+    except ValueError:
+        return None
+
+    base_path = base.path.rstrip("/")
+    if base_path and parsed.path != base_path and not parsed.path.startswith(base_path + "/"):
+        return None
+    return base_path
+
+
+def _select_s3_alias(host: object, uri: str, endpoint: str, aliases: list[str]) -> str:
+    """Choose a previously used matching S3 alias, or ask the user."""
+    if len(aliases) == 1:
+        return aliases[0]
+
+    settings = getattr(host, "_settings", {})
+    recent_aliases = settings.get("recent_uri_aliases")
+    alias_map = recent_aliases if isinstance(recent_aliases, dict) else {}
+    candidates = [alias_map.get(uri)]
+    recent_files = settings.get("recent_files")
+    if isinstance(recent_files, list):
+        for path in recent_files:
+            if not isinstance(path, str):
+                continue
+            if urlparse(path).scheme.lower() == "s3" or _matching_http_base_path(path, endpoint) is not None:
+                candidates.append(alias_map.get(path))
+    state = settings.get("last_remote_configuration")
+    if isinstance(state, dict):
+        candidates.append(state.get("s3_existing_alias"))
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate in aliases:
+            return candidate
+
+    from PySide6.QtWidgets import QInputDialog  # noqa: PLC0415
+
+    chosen, accepted = QInputDialog.getItem(
+        host, "Select S3 remote", "Choose an S3 alias for this URL:", aliases, 0, False,
+    )
+    return chosen if accepted and chosen in aliases else ""
 
 
 def resolve_remote_uri(
@@ -158,29 +220,58 @@ def resolve_remote_uri(
                     locations = dict(raw)
 
         matched_alias = ""
-        matched_url = ""
+        matched_base_path = ""
         for alias, details in locations.items():
             if not isinstance(details, dict):
                 continue
             base_url = str(details.get("url") or details.get("base_url") or "").strip()
-            if base_url and uri.startswith(base_url):
-                if len(base_url) > len(matched_url):
-                    matched_alias = str(alias)
-                    matched_url = base_url
+            base_path = _matching_http_base_path(canonical_uri, base_url) if base_url else None
+            if base_path is not None and (not matched_alias or len(base_path) > len(matched_base_path)):
+                matched_alias = str(alias)
+                matched_base_path = base_path
 
-        remote_path = parsed.path or "/"
-        if not matched_alias:
-            return None, remote_path, (parsed.hostname or "HTTPS"), True
+        http_path = urlsplit(canonical_uri).path
+        remote_path = http_path or "/"
+        if matched_alias:
+            config = {
+                "protocol": "HTTPS",
+                "remote": {
+                    "mode": "Select from existing",
+                    "alias": matched_alias,
+                    "details": locations.get(matched_alias, {}),
+                },
+            }
+            return config, remote_path, matched_alias, False
 
-        config = {
-            "protocol": "HTTPS",
-            "remote": {
-                "mode": "Select from existing",
-                "alias": matched_alias,
-                "details": locations.get(matched_alias, {}),
-            },
-        }
-        return config, remote_path, matched_alias, False
+        if not parsed.query and not parsed.fragment:
+            s3_locations = RemoteConfigurationDialog._load_s3_locations()
+            matches: dict[str, list[str]] = {}
+            for alias, details in s3_locations.items():
+                if not isinstance(alias, str) or not isinstance(details, dict):
+                    continue
+                endpoint = str(details.get("url") or "").strip()
+                base_path = _matching_http_base_path(canonical_uri, endpoint) if endpoint else None
+                if base_path is not None and http_path[len(base_path):].strip("/"):
+                    matches.setdefault(base_path, []).append(alias)
+
+            if matches:
+                base_path = max(matches, key=len)
+                path = unquote(http_path[len(base_path):].lstrip("/"))
+                endpoint = f"{scheme}://{parsed.netloc}{base_path}"
+                chosen_alias = _select_s3_alias(host, canonical_uri, endpoint, matches[base_path])
+                if not chosen_alias:
+                    return None, path, "", False
+                config = {
+                    "protocol": "S3",
+                    "remote": {
+                        "mode": "Select from existing",
+                        "alias": chosen_alias,
+                        "details": dict(s3_locations[chosen_alias]),
+                    },
+                }
+                return config, path, chosen_alias, False
+
+        return None, remote_path, (parsed.hostname or "HTTPS"), True
 
     return None, "", "", False
 
@@ -514,10 +605,11 @@ def open_uri_entry(
     config, remote_path, host_alias, unknown_host = host._resolve_remote_uri(canonical_uri)
     if unknown_host and from_uri_dialog:
         host._configure_remote_for_uri(canonical_uri)
-        config, remote_path, host_alias, _unknown_host_after = host._resolve_remote_uri(canonical_uri)
+        config, remote_path, host_alias, unknown_host = host._resolve_remote_uri(canonical_uri)
 
     if config is None:
-        qmessagebox_cls.critical(host, "Unknown host", "Host route is not known. Configure a remote first.")
+        if unknown_host:
+            qmessagebox_cls.critical(host, "Unknown host", "Host route is not known. Configure a remote first.")
         return
 
     host._open_remote_uri_direct(

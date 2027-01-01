@@ -10,6 +10,7 @@ import types
 import pytest
 import cf
 from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QInputDialog
 
 from xconv2.cf_templates import coordinate_list
 from xconv2.cf_interface import coordinate_info, field_info
@@ -2371,6 +2372,197 @@ def test_resolve_remote_uri_s3_accepts_host_based_uri(monkeypatch: pytest.Monkey
     assert remote_path == "bnl/CMIP6-test.nc"
     assert host_alias == "hpos"
     assert config is not None
+
+
+@pytest.mark.parametrize(
+    ("name", "expected_name"),
+    [("file%20name.nc", "file name.nc"), ("file;v=1.nc", "file;v=1.nc")],
+)
+def test_resolve_https_s3_url_uses_configured_endpoint(
+    monkeypatch: pytest.MonkeyPatch, name: str, expected_name: str,
+) -> None:
+    details = {"url": "https://s3.echo.stfc.ac.uk", "accessKey": "key", "secretKey": "secret"}
+    monkeypatch.setattr(
+        main_window.RemoteConfigurationDialog, "_load_s3_locations",
+        staticmethod(lambda: {"ncsim": details}),
+    )
+    window = types.SimpleNamespace(_settings={})
+
+    config, path, alias, unknown = CFVMain._resolve_remote_uri(
+        window, f"https://s3.echo.stfc.ac.uk/nc-cfa/folder/{name}",
+    )
+
+    assert not unknown
+    assert path == f"nc-cfa/folder/{expected_name}"
+    assert alias == "ncsim"
+    assert config == {
+        "protocol": "S3",
+        "remote": {"mode": "Select from existing", "alias": "ncsim", "details": details},
+    }
+
+
+def test_resolve_https_prefers_configured_https_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        main_window.RemoteConfigurationDialog, "_load_s3_locations",
+        staticmethod(lambda: {"s3": {"url": "https://example.org"}}),
+    )
+    window = types.SimpleNamespace(_settings={
+        "remote_https_locations": {"web": {"url": "https://example.org"}},
+    })
+    config, path, alias, unknown = CFVMain._resolve_remote_uri(window, "https://example.org/bucket/file.nc")
+    assert not unknown
+    assert config is not None and config["protocol"] == "HTTPS"
+    assert (path, alias) == ("/bucket/file.nc", "web")
+
+
+def test_https_route_does_not_match_a_different_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        main_window.RemoteConfigurationDialog, "_load_s3_locations",
+        staticmethod(lambda: {}),
+    )
+    window = types.SimpleNamespace(_settings={
+        "remote_https_locations": {"web": {"url": "https://example.org"}},
+    })
+    config, _path, _alias, unknown = CFVMain._resolve_remote_uri(
+        window, "https://example.org.evil/bucket/file.nc",
+    )
+    assert config is None
+    assert unknown
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "https://example.org.evil/bucket/file.nc",
+        "http://example.org/bucket/file.nc",
+        "https://example.org:8443/bucket/file.nc",
+        "https://example.org:0/base/bucket/file.nc",
+        "https://example.org/baseball/file.nc",
+        "https://example.org/base/bucket/file.nc?signature=token",
+    ],
+)
+def test_https_s3_endpoint_matching_respects_authority_and_path(
+    monkeypatch: pytest.MonkeyPatch, uri: str,
+) -> None:
+    monkeypatch.setattr(
+        main_window.RemoteConfigurationDialog, "_load_s3_locations",
+        staticmethod(lambda: {"s3": {"url": "https://example.org/base"}}),
+    )
+    config, _path, _alias, unknown = CFVMain._resolve_remote_uri(
+        types.SimpleNamespace(_settings={}), uri,
+    )
+    assert config is None
+    assert unknown
+
+
+def test_https_s3_endpoint_path_is_removed_from_object_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        main_window.RemoteConfigurationDialog, "_load_s3_locations",
+        staticmethod(lambda: {"s3": {"url": "https://example.org/base/"}}),
+    )
+    config, path, alias, unknown = CFVMain._resolve_remote_uri(
+        types.SimpleNamespace(_settings={}), "https://example.org/base/bucket/file.nc",
+    )
+    assert not unknown
+    assert config is not None and config["protocol"] == "S3"
+    assert (path, alias) == ("bucket/file.nc", "s3")
+
+
+def test_https_s3_uses_most_specific_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        main_window.RemoteConfigurationDialog, "_load_s3_locations",
+        staticmethod(lambda: {
+            "root": {"url": "https://example.org"},
+            "nested": {"url": "https://example.org/storage"},
+        }),
+    )
+    config, path, alias, unknown = CFVMain._resolve_remote_uri(
+        types.SimpleNamespace(_settings={}), "https://example.org/storage/bucket/file.nc",
+    )
+    assert not unknown
+    assert config is not None and config["protocol"] == "S3"
+    assert (path, alias) == ("bucket/file.nc", "nested")
+
+
+@pytest.mark.parametrize("preferred", ["recent", "configured", "unrelated_recent", "choose", "cancel"])
+def test_https_s3_alias_selection(monkeypatch: pytest.MonkeyPatch, preferred: str) -> None:
+    locations = {
+        "first": {"url": "https://example.org", "accessKey": "first-key"},
+        "second": {"url": "https://example.org", "accessKey": "second-key"},
+    }
+    monkeypatch.setattr(
+        main_window.RemoteConfigurationDialog, "_load_s3_locations",
+        staticmethod(lambda: locations),
+    )
+    settings = {}
+    if preferred == "recent":
+        settings = {
+            "recent_files": ["https://example.org/bucket/old.nc"],
+            "recent_uri_aliases": {"https://example.org/bucket/old.nc": "second"},
+        }
+    elif preferred == "configured":
+        settings = {"last_remote_configuration": {"s3_existing_alias": "second"}}
+    elif preferred == "unrelated_recent":
+        settings = {
+            "recent_files": ["https://unrelated.org/old.nc"],
+            "recent_uri_aliases": {"https://unrelated.org/old.nc": "first"},
+        }
+    prompts = []
+
+    def choose(_parent, _title, _label, aliases, _index, _editable):
+        prompts.append(aliases)
+        return "second", preferred != "cancel"
+
+    monkeypatch.setattr(QInputDialog, "getItem", choose)
+    config, path, alias, unknown = CFVMain._resolve_remote_uri(
+        types.SimpleNamespace(_settings=settings), "https://example.org/bucket/file.nc",
+    )
+    assert not unknown
+    assert path == "bucket/file.nc"
+    if preferred == "cancel":
+        assert config is None
+        assert alias == ""
+    else:
+        assert config is not None and config["remote"]["details"] == locations["second"]
+        assert alias == "second"
+    assert bool(prompts) == (preferred in {"unrelated_recent", "choose", "cancel"})
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_open_uri_routes_or_cancels_s3_alias_selection(
+    monkeypatch: pytest.MonkeyPatch, accepted: bool,
+) -> None:
+    locations = {
+        "first": {"url": "https://example.org"},
+        "second": {"url": "https://example.org"},
+    }
+    monkeypatch.setattr(
+        main_window.RemoteConfigurationDialog, "_load_s3_locations",
+        staticmethod(lambda: locations),
+    )
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *_args: ("second", accepted))
+    opened = []
+    errors = []
+    window = types.SimpleNamespace(_settings={})
+    window._resolve_remote_uri = lambda uri: CFVMain._resolve_remote_uri(window, uri)
+    window._open_remote_uri_direct = lambda **kwargs: opened.append(kwargs)
+    message_box = types.SimpleNamespace(critical=lambda *args: errors.append(args))
+    uri = "https://example.org/bucket/file.nc"
+
+    main_window._remote_flow_ops.open_uri_entry(
+        window, uri, from_uri_dialog=True,
+        canonical_remote_uri=lambda value: value, qmessagebox_cls=message_box,
+    )
+
+    assert not errors
+    if accepted:
+        assert len(opened) == 1
+        assert opened[0]["uri"] == uri
+        assert opened[0]["remote_path"] == "bucket/file.nc"
+        assert opened[0]["host_alias"] == "second"
+        assert opened[0]["config"]["protocol"] == "S3"
+    else:
+        assert not opened
 
 
 def test_resolve_remote_uri_ssh_strips_leading_slash_from_path(monkeypatch: pytest.MonkeyPatch) -> None:

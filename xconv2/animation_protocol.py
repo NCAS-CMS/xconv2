@@ -126,6 +126,7 @@ class AnimationEnd:
     session_id: str | None
     frames_emitted: int
     completed_at: float
+    interrupted: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to payload dict."""
@@ -134,6 +135,7 @@ class AnimationEnd:
             "session_id": self.session_id,
             "frames_emitted": self.frames_emitted,
             "completed_at": self.completed_at,
+            "interrupted": self.interrupted,
         }
 
     @classmethod
@@ -144,6 +146,7 @@ class AnimationEnd:
             session_id=data.get("session_id"),
             frames_emitted=int(data.get("frames_emitted", 0)),
             completed_at=float(data.get("completed_at", time.time())),
+            interrupted=bool(data.get("interrupted", False)),
         )
 
 

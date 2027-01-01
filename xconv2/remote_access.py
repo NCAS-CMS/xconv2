@@ -21,7 +21,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from xconv2.cache_utils import parse_disk_expiry_seconds, prune_disk_cache
 from xconv2.logging_utils import normalize_scope_levels
@@ -106,6 +106,17 @@ class RemoteFilesystemSpec:
 # Internal helpers
 # ---------------------------------------------------------------------------
 
+class _S3DatasetHandle:
+    """Keep the original S3 URI available when the cache returns a local file."""
+
+    def __init__(self, handle: Any, uri: str) -> None:
+        self._handle = handle
+        self.url = uri
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_handle"), name)
+
+
 def _maybe_wrap_umfive(filesystem: Any, path: str, protocol: str) -> Any:
     """Return a umfive.File or a plain open handle for the path."""
     fh = filesystem.open(path, "rb")
@@ -124,6 +135,8 @@ def _maybe_wrap_umfive(filesystem: Any, path: str, protocol: str) -> Any:
                 "wrapper"
             )
 
+    if protocol == "s3" and PurePosixPath(path).suffix.lower() not in _PP_FORMAT_EXTENSIONS:
+        return _S3DatasetHandle(fh, _normalize_s3_uri(path))
     return fh
 
 
@@ -138,7 +151,7 @@ def _normalize_s3_uri(path: str) -> str:
     parsed = urlparse(text)
     if parsed.scheme:
         return text
-    return f"s3://{text.lstrip('/')}"
+    return f"s3://{quote(text.lstrip('/'), safe='/')}"
 
 
 def _zarr_reader_input_for_filesystem(filesystem: Any, path: str, protocol: str) -> Any:
@@ -214,6 +227,7 @@ class RemoteAccessSession:
     def __init__(self, filesystem: Any) -> None:
         self.filesystem = filesystem
         self._open_handles: list[Any] = []
+        self.last_read_warnings: list[str] = []
 
     def _close_open_handles(self) -> None:
         """Close any file handles retained for lazy remote field access."""
@@ -263,6 +277,7 @@ class RemoteAccessSession:
         descriptor: dict[str, Any],
         datasets: str | list[str],
         reader: Callable[..., Any],
+        retain_open_handles: bool = False,
     ) -> Any:
         """
         Read fields with descriptor-aware dataset normalization.
@@ -279,7 +294,9 @@ class RemoteAccessSession:
         protocol = str(descriptor.get("protocol", "")).lower()
         normalized_paths = normalized if isinstance(normalized, list) else [normalized]
         has_zarr_input = any(_is_zarr_dataset_path(path) for path in normalized_paths)
-        self._close_open_handles()
+        if not retain_open_handles:
+            self._close_open_handles()
+        self.last_read_warnings = []
 
         if has_zarr_input:
             # Keep Zarr reads cache-aware by using mapper inputs from the already
@@ -290,20 +307,46 @@ class RemoteAccessSession:
             ]
             return reader(zarr_inputs if isinstance(normalized, list) else zarr_inputs[0])
 
+        previous_handles = len(self._open_handles)
         try:
             if isinstance(normalized, list):
-                self._open_handles = [
-                    _maybe_wrap_umfive(self.filesystem, path, protocol)
-                    for path in normalized
-                ]
-                opened: Any = list(self._open_handles)
+                opened: Any = []
+                for path in normalized:
+                    handle = _maybe_wrap_umfive(self.filesystem, path, protocol)
+                    self._open_handles.append(handle)
+                    opened.append(handle)
             else:
                 opened = _maybe_wrap_umfive(self.filesystem, normalized, protocol)
-                self._open_handles = [opened]
+                self._open_handles.append(opened)
             logging.info(f'Attempting to open remote dataset(s) with reader: {opened}')
-            return reader(opened)
+            fields = reader(opened)
+            if protocol == "s3":
+                for field in fields:
+                    data = getattr(field, "data", None)
+                    has_aggregated_data = getattr(data, "nc_has_aggregated_data", None)
+                    get_aggregated_data = getattr(data, "nc_get_aggregated_data", None)
+                    if (
+                        callable(has_aggregated_data)
+                        and callable(get_aggregated_data)
+                        and has_aggregated_data()
+                        and "uris" in get_aggregated_data()
+                    ):
+                        warning = (
+                            "CFA fragments are opened separately by the CF reader. "
+                            "The configured S3 endpoint, credentials and disk cache are "
+                            "not applied to fragment reads; some fragments may fail to open."
+                        )
+                        self.last_read_warnings.append(warning)
+                        logger.warning(warning)
+                        break
+            return fields
         except Exception:
-            self._close_open_handles()
+            new_handles = self._open_handles[previous_handles:]
+            del self._open_handles[previous_handles:]
+            for handle in new_handles:
+                close = getattr(handle, "close", None)
+                if callable(close):
+                    close()
             raise
 
     def close(self) -> None:

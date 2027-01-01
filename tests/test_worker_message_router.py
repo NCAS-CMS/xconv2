@@ -137,6 +137,29 @@ def test_router_delivers_science_stack_report() -> None:
     assert host.report == "cf: 3.21.0\ncommit: abc"
 
 
+def test_remote_open_displays_fragment_access_warning() -> None:
+    class _Host:
+        _pending_remote_open_loop = None
+        file_open_mode = "single"
+        _loaded_file_paths = []
+        warnings = []
+
+        def _set_window_title_for_file(self, _uri):
+            pass
+
+        def _show_status_message(self, _message, is_error=False):
+            pass
+
+        def _show_remote_open_warning(self, message):
+            self.warnings.append(message)
+
+    host = _Host()
+    payload = {"ok": True, "uri": "s3://bucket/aggregate.nc", "warning": "Fragment reads are not cached"}
+    encoded = base64.b64encode(pickle.dumps(payload)).decode("ascii")
+    WorkerMessageRouter(host).handle_line(f"REMOTE_OPEN_RESULT:{encoded}")
+    assert host.warnings == ["Fragment reads are not cached"]
+
+
 def test_router_reports_invalid_science_stack_payload(caplog) -> None:
     caplog.set_level(logging.WARNING, logger="xconv2.worker_message_router")
     class _Host:
@@ -161,6 +184,21 @@ def test_status_handler_formats_task_complete_with_elapsed_time() -> None:
     assert host.complete_calls == [True]
     assert host.saved_statuses == ["Task Complete (2.50s)"]
     assert host.shown_statuses == [("Task Complete (2.50s)", False)]
+
+
+def test_status_handler_preserves_interrupted_animation_message_once() -> None:
+    host = _DummyStatusHost()
+    host._pending_animation_completion_status = "Animation interrupted, 2/4 frames completed."
+    handler = WorkerStatusHandler(host)
+
+    handler.handle_status_line("STATUS:Task Complete")
+    handler.handle_status_line("STATUS:Task Complete")
+
+    assert host.complete_calls == [True, True]
+    assert host.shown_statuses == [
+        ("Animation interrupted, 2/4 frames completed.", False),
+        ("Task Complete (2.50s)", False),
+    ]
 
 
 def test_status_handler_ignores_stale_error_when_not_plotting() -> None:

@@ -9,9 +9,11 @@ from dataclasses import dataclass, field
 import types
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+import pytest
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt
 from PySide6.QtGui import QIcon, QPixmap
-from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QStyle
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QStyle, QWidget
+from shiboken6 import delete
 
 from xconv2.cache_utils import prune_disk_cache
 from xconv2.main_window import CFVMain
@@ -1737,6 +1739,193 @@ def test_plot_ops_animation_merges_animation_options_into_contour_options() -> N
     assert host.captured_plot_options.get("frame_border_px") == 22
     assert host.captured_plot_options.get("trim_frame_whitespace") is False
     assert host.captured_plot_options.get("max_frames") == 40
+
+
+def test_plot_callbacks_are_cancelled_when_plot_widget_is_deleted(monkeypatch) -> None:
+    app = QApplication.instance() or QApplication([])
+    host = QWidget()
+    controller = PlotViewController(host)
+    container = controller.create_plot_area()
+    calls = []
+    monkeypatch.setattr(controller, "set_plot_action_options", lambda **_kwargs: None)
+    monkeypatch.setattr(controller, "set_plot_loading", lambda *_args: None)
+    monkeypatch.setattr(controller, "refresh_plot_pixmap", lambda: None)
+    monkeypatch.setattr(controller, "fit_window_to_plot_aspect", lambda: calls.append("fit"))
+    monkeypatch.setattr(controller, "_apply_window_width_for_info_panel", lambda visible: calls.append(visible))
+
+    image = QPixmap(2, 2)
+    image.fill(Qt.red)
+    data = QByteArray()
+    buffer = QBuffer(data)
+    assert buffer.open(QIODevice.WriteOnly)
+    assert image.save(buffer, "PNG")
+    buffer.close()
+
+    controller.set_plot_image(bytes(data))
+    controller.adjust_window_width_for_info_panel(False)
+    app.processEvents()
+    assert calls == ["fit", False]
+
+    calls.clear()
+    controller.set_plot_image(bytes(data))
+    controller.adjust_window_width_for_info_panel(False)
+    delete(container)
+    app.processEvents()
+    assert calls == []
+    host.close()
+
+
+def test_finish_animation_button_remains_visible_after_frame(tmp_path: Path) -> None:
+    from xconv2.animation_session import AnimationSessionController
+
+    app = QApplication.instance() or QApplication([])
+    host = QWidget()
+    host._animation_session_controller = AnimationSessionController()
+    host.selected_plot_action = "animation"
+    host.last_varying_dims = 3
+    host._show_status_message = lambda *_args, **_kwargs: None
+    host._current_animation_session = lambda: CFVMain._current_animation_session(host)
+    host._on_animation_finish_build = lambda: CFVMain._on_animation_finish_build(host)
+    played = []
+    host._on_animation_play_pause = lambda: played.append(True)
+    controller = PlotViewController(host)
+    container = controller.create_plot_area()
+    host._set_plot_loading = controller.set_plot_loading
+    host.set_plot_image = controller.set_plot_image
+    controller.set_plot_action_options(has_existing_plot=False, supports_animation=True, varying_dims=3)
+    container.show()
+    app.processEvents()
+
+    stop_file = tmp_path / "stop"
+    stop_file.touch()
+    CFVMain._handle_animation_start(
+        host, request_id="req-1", session_id=None, total_frames=3,
+        fps_hint=None, title_template=None, stop_file=str(stop_file),
+    )
+    assert host.anim_finish_build_button.isVisible()
+
+    image = QPixmap(2, 2)
+    image.fill(Qt.red)
+    data = QByteArray()
+    buffer = QBuffer(data)
+    assert buffer.open(QIODevice.WriteOnly)
+    assert image.save(buffer, "PNG")
+    buffer.close()
+    CFVMain._handle_animation_frame(
+        host, request_id="req-1", session_id=None, frame_index=0, png_bytes=bytes(data),
+    )
+    assert host.anim_finish_build_button.isVisible()
+    assert host.anim_finish_build_button.isEnabled()
+    host.anim_finish_build_button.click()
+    assert stop_file.read_bytes() == b"1"
+    assert not host.anim_finish_build_button.isEnabled()
+    CFVMain._handle_animation_end(host, request_id="req-1", session_id=None, frames_emitted=1, interrupted=True)
+    assert host.anim_finish_build_button.isHidden()
+    assert played == [True]
+    container.close()
+    host.close()
+
+
+def test_finish_animation_build_requests_stop_and_starts_buffered_playback(tmp_path: Path) -> None:
+    from xconv2.animation_session import AnimationPlaybackState, AnimationSessionController
+
+    stop_file = tmp_path / "stop"
+    stop_file.touch()
+    controller = AnimationSessionController()
+    session = controller.create_session("req-1")
+    session.mark_started(total_frames=4, fps_hint=8.0, title_template=None)
+    session.stop_file = str(stop_file)
+    session.add_frame(b"frame-0")
+    statuses = []
+    played = []
+
+    class _Button:
+        def setEnabled(self, enabled):
+            self.enabled = enabled
+
+        def setText(self, text):
+            self.text = text
+
+        def hide(self):
+            self.hidden = True
+
+    host = types.SimpleNamespace(
+        _animation_session_controller=controller,
+        _active_animation_request_id="req-1",
+        selected_plot_action="animation",
+        anim_finish_build_button=_Button(),
+        anim_play_pause_button=_Button(),
+        anim_stop_button=_Button(),
+        anim_export_button=_Button(),
+        _show_status_message=lambda message, is_error=False: statuses.append((message, is_error)),
+        _set_plot_loading=lambda *_args: None,
+        _on_animation_play_pause=lambda: played.append(True),
+    )
+    host._current_animation_session = lambda: CFVMain._current_animation_session(host)
+
+    CFVMain._on_animation_finish_build(host)
+    assert stop_file.read_bytes() == b"1"
+    assert session.finish_requested
+    assert not host.anim_finish_build_button.enabled
+
+    session.add_frame(b"frame-1")
+    CFVMain._handle_animation_end(host, request_id="req-1", session_id=None, frames_emitted=2, interrupted=True)
+    assert session.playback_state == AnimationPlaybackState.BUFFERED
+    assert session.frames == [b"frame-0", b"frame-1"]
+    assert session.stop_file is None
+    assert played == [True]
+    assert host.anim_finish_build_button.hidden
+    assert statuses[-1] == ("Animation interrupted, 2/4 frames completed.", False)
+
+
+def test_finish_animation_build_reports_missing_stop_file(tmp_path: Path) -> None:
+    from xconv2.animation_session import AnimationSession
+
+    session = AnimationSession(request_id="req-1", stop_file=str(tmp_path / "missing"))
+    statuses = []
+    host = types.SimpleNamespace(
+        _current_animation_session=lambda: session,
+        _show_status_message=lambda message, is_error=False: statuses.append((message, is_error)),
+    )
+
+    CFVMain._on_animation_finish_build(host)
+
+    assert not session.finish_requested
+    assert len(statuses) == 1 and statuses[0][1]
+
+
+@pytest.mark.parametrize(
+    ("total", "interrupted", "expected"),
+    [
+        (None, True, "Animation interrupted, 2 frames completed (total unknown)."),
+        (1, True, "Animation interrupted, 2 frames completed (total unknown)."),
+        (4, False, "Animation buffered: 2 frame(s) ready (target 8.0 fps)."),
+    ],
+)
+def test_animation_finish_status_handles_unknown_total_and_normal_completion(total, interrupted, expected) -> None:
+    from xconv2.animation_session import AnimationSessionController
+
+    controller = AnimationSessionController()
+    session = controller.create_session("req-1")
+    session.mark_started(total_frames=total, fps_hint=8.0, title_template=None)
+    session.add_frame(b"frame-0")
+    session.add_frame(b"frame-1")
+    session.finish_requested = True
+    statuses = []
+    host = types.SimpleNamespace(
+        _animation_session_controller=controller,
+        _active_animation_request_id="req-1",
+        selected_plot_action="animation",
+        _show_status_message=lambda message, is_error=False: statuses.append(message),
+        _set_plot_loading=lambda *_args: None,
+        _on_animation_play_pause=lambda: None,
+    )
+
+    CFVMain._handle_animation_end(
+        host, request_id="req-1", session_id=None, frames_emitted=2, interrupted=interrupted,
+    )
+
+    assert statuses[-1] == expected
 
 
 def test_animation_playback_respects_loop_and_fps_interval() -> None:
