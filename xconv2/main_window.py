@@ -1267,57 +1267,62 @@ class CFVMain(CFVCore):
     def _is_remote_source_uri(uri: str) -> bool:
         return _replay_ops.is_remote_source_uri(uri)
 
-    def _open_remote_uri_for_replay_sync(self, uri: str) -> None:
+    def _open_remote_uri_sync(self, uri: str, *, timeout_ms: int | None = 15000) -> bool:
         """Open one remote URI via the normal remote-control path and wait for REMOTE_OPEN_RESULT."""
         canonical_uri = CFVCore._canonical_remote_uri(uri)
+        if not self._is_remote_source_uri(canonical_uri):
+            raise ValueError(f"Unsupported URI protocol: {urlparse(canonical_uri).scheme}")
         config, remote_path, host_alias, unknown_host = self._resolve_remote_uri(canonical_uri)
-        if unknown_host or config is None:
-            raise ValueError(f"Replay could not resolve remote source URI: {canonical_uri}")
+        if unknown_host:
+            raise ValueError(f"Could not resolve remote source URI: {canonical_uri}")
+        if config is None:
+            return False
 
         self._pending_remote_open_result = None
+        self._pending_metadata_source = None
         self._pending_remote_open_loop = QEventLoop()
         open_loop = self._pending_remote_open_loop
 
         timeout = QTimer(self)
         timeout.setSingleShot(True)
         timeout.timeout.connect(open_loop.quit)
-        timeout.start(15000)
-
-        before_prepare_failure = str(getattr(self, "_pending_prepare_failure_message", "") or "")
-        self._open_remote_uri_direct(
-            uri=canonical_uri,
-            remote_path=remote_path,
-            config=config,
-            host_alias=host_alias,
-        )
-        after_prepare_failure = str(getattr(self, "_pending_prepare_failure_message", "") or "")
-        if after_prepare_failure and after_prepare_failure != before_prepare_failure:
+        if timeout_ms is not None:
+            timeout.start(timeout_ms)
+        self.worker.finished.connect(open_loop.quit)
+        try:
+            before_prepare_failure = str(getattr(self, "_pending_prepare_failure_message", "") or "")
+            self._open_remote_uri_direct(
+                uri=canonical_uri,
+                remote_path=remote_path,
+                config=config,
+                host_alias=host_alias,
+            )
+            after_prepare_failure = str(getattr(self, "_pending_prepare_failure_message", "") or "")
+            if after_prepare_failure and after_prepare_failure != before_prepare_failure:
+                raise ValueError(f"Remote open failed for {canonical_uri}: {after_prepare_failure}")
+            if self._pending_remote_open_result is None and self._pending_metadata_source != canonical_uri:
+                raise ValueError(f"Remote open was not started for {canonical_uri}")
+            if self._pending_remote_open_result is None and self._pending_remote_open_loop is not None:
+                open_loop.exec()
+        finally:
             self._pending_remote_open_loop = None
             timeout.stop()
-            raise ValueError(f"Replay remote preload failed for {canonical_uri}: {after_prepare_failure}")
-
-        if self._pending_remote_open_result is None and self._pending_remote_open_loop is not None:
-            open_loop.exec()
+            self.worker.finished.disconnect(open_loop.quit)
 
         timed_out = not bool(self._pending_remote_open_result)
-        if timeout.isActive():
-            timeout.stop()
-        self._pending_remote_open_loop = None
-
         payload = self._pending_remote_open_result
         self._pending_remote_open_result = None
         if timed_out or not isinstance(payload, dict):
-            raise ValueError(f"Replay remote preload timed out for source: {canonical_uri}")
+            raise ValueError(f"Remote open did not complete for source: {canonical_uri}")
         if not bool(payload.get("ok")):
             error = str(payload.get("error") or "Remote open failed")
-            raise ValueError(f"Replay remote preload failed for {canonical_uri}: {error}")
+            raise ValueError(f"Remote open failed for {canonical_uri}: {error}")
+        return True
 
-    def _load_local_source_for_replay_sync(self, file_path: str, *, append: bool) -> None:
+    def _load_local_source_sync(
+        self, file_path: str, *, append: bool, timeout_ms: int | None = 15000,
+    ) -> None:
         """Load one local source via worker and wait for METADATA response."""
-        loader = getattr(self, "_load_selected_file", None)
-        if not callable(loader):
-            return
-
         self._pending_metadata_received = False
         self._pending_metadata_error = ""
         self._pending_metadata_loop = QEventLoop()
@@ -1326,22 +1331,23 @@ class CFVMain(CFVCore):
         timeout = QTimer(self)
         timeout.setSingleShot(True)
         timeout.timeout.connect(metadata_loop.quit)
-        timeout.start(15000)
-
-        loader(file_path, clear_existing=False, append_metadata=append)
-
-        if self._pending_metadata_loop is not None:
-            metadata_loop.exec()
+        if timeout_ms is not None:
+            timeout.start(timeout_ms)
+        self.worker.finished.connect(metadata_loop.quit)
+        try:
+            self._load_selected_file(file_path, clear_existing=False, append_metadata=append)
+            if self._pending_metadata_loop is not None:
+                metadata_loop.exec()
+        finally:
+            self._pending_metadata_loop = None
+            timeout.stop()
+            self.worker.finished.disconnect(metadata_loop.quit)
 
         timed_out = not self._pending_metadata_received and not bool(self._pending_metadata_error)
-        if timeout.isActive():
-            timeout.stop()
-        self._pending_metadata_loop = None
-
         if self._pending_metadata_error:
-            raise ValueError(f"Replay local preload failed for {file_path}: {self._pending_metadata_error}")
+            raise ValueError(f"Local open failed for {file_path}: {self._pending_metadata_error}")
         if timed_out:
-            raise ValueError(f"Replay local preload timed out for source: {file_path}")
+            raise ValueError(f"Local open did not complete for source: {file_path}")
 
     def _field_reference_for_index(self, index: int) -> dict[str, object] | None:
         """Build a stable field reference for one current list index."""

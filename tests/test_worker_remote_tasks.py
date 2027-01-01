@@ -390,6 +390,65 @@ def test_read_remote_fields_uses_filesystem_keyword(tmp_path: Path) -> None:
     assert fake_fs.open_calls == [("/data/file.nc", "rb")]
 
 
+def test_remote_append_keeps_previous_field_readable(tmp_path: Path, monkeypatch) -> None:
+    import xconv2.cf_interface as cf_interface
+
+    class _TrackingFilesystem(_FakeFilesystem):
+        def __init__(self, payload: bytes) -> None:
+            super().__init__(payload)
+            self.handles = []
+
+        def open(self, path: str, mode: str):
+            handle = super().open(path, mode)
+            self.handles.append(handle)
+            return handle
+
+    filesystem = _TrackingFilesystem(_build_example_netcdf_bytes(tmp_path))
+    entry = worker.RemoteSessionEntry(
+        session_id="session", descriptor_hash="hash",
+        descriptor={"protocol": "sftp"}, filesystem=filesystem,
+    )
+    monkeypatch.setattr(worker, "_prepare_remote_session", lambda **_kwargs: entry)
+    monkeypatch.setattr(worker, "_ensure_worker_runtime_loaded", lambda: None)
+    monkeypatch.setattr(worker, "cf_interface", cf_interface, raising=False)
+    monkeypatch.setattr(worker, "send_to_gui", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(worker, "worker_globals", {})
+    payload = {
+        "session_id": "session", "descriptor_hash": "hash",
+        "descriptor": {"protocol": "sftp"},
+    }
+    try:
+        worker._handle_control_task("REMOTE_OPEN", {**payload, "uri": "ssh://host/one.nc", "path": "one.nc"})
+        worker._handle_control_task(
+            "REMOTE_OPEN",
+            {**payload, "uri": "ssh://host/two.nc", "path": "two.nc", "append": True},
+        )
+        assert len(worker.worker_globals["f"]) == 2
+        assert not filesystem.handles[0].closed
+        assert worker.worker_globals["f"][0].array.shape == cf.example_field(0).shape
+    finally:
+        entry.session.close()
+
+
+def test_session_cleanup_retains_live_remote_fields(monkeypatch) -> None:
+    import time
+    import weakref
+
+    field = cf.example_field(0)
+    entry = worker.RemoteSessionEntry(
+        session_id="session", descriptor_hash="hash",
+        descriptor={"protocol": "sftp"}, filesystem=_FakeFilesystem(),
+    )
+    entry.field_refs.append(weakref.ref(field))
+    entry.last_used = time.monotonic() - worker.REMOTE_SESSION_TTL_SECONDS - 1
+    monkeypatch.setattr(worker, "remote_session_pool", {"hash": entry})
+    worker._cleanup_remote_session_pool()
+    assert worker.remote_session_pool["hash"] is entry
+    del field
+    worker._cleanup_remote_session_pool()
+    assert "hash" not in worker.remote_session_pool
+
+
 def test_remote_open_reports_cfa_fragment_access_warning(tmp_path: Path, monkeypatch) -> None:
     fragment = tmp_path / "fragment.nc"
     aggregate = tmp_path / "aggregate.nc"

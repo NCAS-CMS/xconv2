@@ -10,12 +10,13 @@ import logging
 import sys
 from pathlib import Path
 from typing import Sequence
+from urllib.parse import urlparse
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from .core_window import CFVCore
-from .main_window import CFVMain
+from .main_window import CFVMain, _normalize_source_path_or_uri
 from . import __version__
 from .logging_utils import configure_logging
 
@@ -24,12 +25,18 @@ logger = logging.getLogger(__name__)
 __all__ = ["CFVCore", "CFVMain", "main"]
 
 
+def _normalize_cli_source(source: str) -> str:
+    if urlparse(source).scheme:
+        return _normalize_source_path_or_uri(source)
+    return str(Path(source).expanduser())
+
+
 def _launch_paths_from_argv(argv: Sequence[str]) -> list[str]:
-    """Return normalized positional file paths from CLI arguments."""
+    """Return normalized positional file paths and URIs from CLI arguments."""
     parser = argparse.ArgumentParser(
         prog="xconv2",
-        usage="%(prog)s [options] [FILE ...]",
-        description="Open local data files in xconv2.",
+        usage="%(prog)s [options] [FILE_OR_URI ...]",
+        description="Open local files or remote URIs in xconv2.",
         epilog="Use -- before filenames that match a command-line option.",
         allow_abbrev=False,
     )
@@ -37,7 +44,7 @@ def _launch_paths_from_argv(argv: Sequence[str]) -> list[str]:
     _, paths = parser.parse_known_args(argv)
     if "--" in paths:
         paths.remove("--")
-    return [str(Path(arg).expanduser()) for arg in paths]
+    return [_normalize_cli_source(arg) for arg in paths]
 
 
 def _open_paths_from_cli(window: CFVMain, file_paths: Sequence[str]) -> None:
@@ -46,18 +53,43 @@ def _open_paths_from_cli(window: CFVMain, file_paths: Sequence[str]) -> None:
     One file opens in single-file mode and is added to recents.
     Multiple files switch to multi-file mode and open all selected files.
     """
-    normalized = [str(Path(path).expanduser()) for path in file_paths if str(path).strip()]
+    normalized = [_normalize_cli_source(path) for path in file_paths if str(path).strip()]
     if not normalized:
         return
 
     if len(normalized) == 1:
         file_path = normalized[0]
+        if urlparse(file_path).scheme:
+            window._open_uri_entry(file_path, from_uri_dialog=True)
+            return
         window._set_window_title_for_file(file_path)
         window._record_recent_file(file_path)
         window.on_file_selected(file_path)
         return
 
     window._set_file_open_mode("multi")
+    if any(urlparse(path).scheme for path in normalized):
+        for path in normalized:
+            if path in window._loaded_file_paths:
+                continue
+            try:
+                if urlparse(path).scheme:
+                    if not window._open_remote_uri_sync(path, timeout_ms=None):
+                        return
+                else:
+                    window._load_local_source_sync(
+                        path, append=bool(window._loaded_file_paths), timeout_ms=None,
+                    )
+                    if path not in window._loaded_file_paths:
+                        window._loaded_file_paths.append(path)
+                    window._record_recent_file(path)
+                    window._refresh_open_files_menu()
+                    window.setWindowTitle(f"{window.base_window_title}: {len(window._loaded_file_paths)} files")
+            except ValueError as exc:
+                window._show_status_message(str(exc), is_error=True)
+                QMessageBox.warning(window, "Unable to open startup source", str(exc))
+                return
+        return
     for file_path in normalized:
         window._record_recent_file(file_path)
     window.setWindowTitle(f"{window.base_window_title}: {len(normalized)} files")

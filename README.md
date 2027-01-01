@@ -33,10 +33,11 @@ pip install xconv2
 
 and then you should have `xconv2` available on your command line in that environment.  You could of course pip install into your own environment, but you will need to ensure it has cartopy and udunits2 in it (both via conda or mamba).
 
-Run `xconv2 [FILE ...]` to launch the viewer, optionally opening one or more
-local files. Use `xconv2 --help` for command-line help or `xconv2 --version`
-to print the installed version without starting the GUI. To open a file named
-like an option, put `--` before it (for example, `xconv2 -- --help`).
+Run `xconv2 [FILE_OR_URI ...]` to launch the viewer, optionally opening local
+files and remote URIs together. Remote URIs use the configured remote routes.
+Use `xconv2 --help` for command-line help or `xconv2 --version` to print the
+installed version without starting the GUI. To open a file named like an
+option, put `--` before it (for example, `xconv2 -- --help`).
 
 ### Conda Environments
 
@@ -61,6 +62,13 @@ pip install p5rem
 Without `p5rem`, the SSH tab is greyed out in the remote browsing and
 configuration dialogs. Clicking it displays installation guidance; S3 and
 HTTPS remain available.
+
+### Opening S3 URLs
+
+Open URI accepts an HTTP(S) object URL matching a configured S3 endpoint.
+An explicitly configured HTTPS route takes precedence. If multiple S3 aliases
+match, xconv2 uses a previously selected matching alias or asks you to choose.
+URLs with query strings or fragments are not converted to S3 paths.
 
 ## Documentation
 

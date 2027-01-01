@@ -277,6 +277,7 @@ class RemoteAccessSession:
         descriptor: dict[str, Any],
         datasets: str | list[str],
         reader: Callable[..., Any],
+        retain_open_handles: bool = False,
     ) -> Any:
         """
         Read fields with descriptor-aware dataset normalization.
@@ -293,7 +294,8 @@ class RemoteAccessSession:
         protocol = str(descriptor.get("protocol", "")).lower()
         normalized_paths = normalized if isinstance(normalized, list) else [normalized]
         has_zarr_input = any(_is_zarr_dataset_path(path) for path in normalized_paths)
-        self._close_open_handles()
+        if not retain_open_handles:
+            self._close_open_handles()
         self.last_read_warnings = []
 
         if has_zarr_input:
@@ -305,16 +307,17 @@ class RemoteAccessSession:
             ]
             return reader(zarr_inputs if isinstance(normalized, list) else zarr_inputs[0])
 
+        previous_handles = len(self._open_handles)
         try:
             if isinstance(normalized, list):
-                self._open_handles = [
-                    _maybe_wrap_umfive(self.filesystem, path, protocol)
-                    for path in normalized
-                ]
-                opened: Any = list(self._open_handles)
+                opened: Any = []
+                for path in normalized:
+                    handle = _maybe_wrap_umfive(self.filesystem, path, protocol)
+                    self._open_handles.append(handle)
+                    opened.append(handle)
             else:
                 opened = _maybe_wrap_umfive(self.filesystem, normalized, protocol)
-                self._open_handles = [opened]
+                self._open_handles.append(opened)
             logging.info(f'Attempting to open remote dataset(s) with reader: {opened}')
             fields = reader(opened)
             if protocol == "s3":
@@ -338,7 +341,12 @@ class RemoteAccessSession:
                         break
             return fields
         except Exception:
-            self._close_open_handles()
+            new_handles = self._open_handles[previous_handles:]
+            del self._open_handles[previous_handles:]
+            for handle in new_handles:
+                close = getattr(handle, "close", None)
+                if callable(close):
+                    close()
             raise
 
     def close(self) -> None:

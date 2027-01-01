@@ -13,6 +13,7 @@ import time
 import resource
 import tempfile
 import uuid
+import weakref
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
@@ -76,6 +77,7 @@ class RemoteSessionEntry:
         self.session = session or RemoteAccessSession(filesystem)
         self.created_at = now
         self.last_used = now
+        self.field_refs: list[weakref.ReferenceType] = []
 
 
 remote_session_pool: dict[str, RemoteSessionEntry] = {}
@@ -313,14 +315,16 @@ def _send_remote_status(
     )
 
 
-def _cleanup_remote_session_pool() -> None:
+def _cleanup_remote_session_pool(*, protected_hash: str | None = None) -> None:
     """Evict expired or excess cached sessions."""
     now = time.monotonic()
 
     expired_keys = [
         key
         for key, entry in remote_session_pool.items()
-        if (now - entry.last_used) > REMOTE_SESSION_TTL_SECONDS
+        if key != protected_hash
+        and not any(ref() is not None for ref in entry.field_refs)
+        and (now - entry.last_used) > REMOTE_SESSION_TTL_SECONDS
     ]
     for key in expired_keys:
         entry = remote_session_pool.pop(key)
@@ -329,7 +333,13 @@ def _cleanup_remote_session_pool() -> None:
     if len(remote_session_pool) <= REMOTE_SESSION_MAX:
         return
 
-    by_age = sorted(remote_session_pool.items(), key=lambda item: item[1].last_used)
+    by_age = sorted(
+        (
+            (key, entry) for key, entry in remote_session_pool.items()
+            if key != protected_hash and not any(ref() is not None for ref in entry.field_refs)
+        ),
+        key=lambda item: item[1].last_used,
+    )
     for key, entry in by_age[: max(0, len(remote_session_pool) - REMOTE_SESSION_MAX)]:
         remote_session_pool.pop(key, None)
         _close_remote_session_entry(entry)
@@ -342,7 +352,7 @@ def _prepare_remote_session(
     descriptor: dict[str, Any],
 ) -> RemoteSessionEntry:
     """Prepare or reuse a cached worker-side remote filesystem session."""
-    _cleanup_remote_session_pool()
+    _cleanup_remote_session_pool(protected_hash=descriptor_hash)
 
     entry = remote_session_pool.get(descriptor_hash)
     if entry is not None:
@@ -396,7 +406,7 @@ def _prepare_remote_session(
         filesystem=filesystem,
     )
     remote_session_pool[descriptor_hash] = entry
-    _cleanup_remote_session_pool()
+    _cleanup_remote_session_pool(protected_hash=descriptor_hash)
     elapsed = max(0.0, time.monotonic() - started)
     _send_remote_status(
         "ready",
@@ -434,6 +444,7 @@ def _read_remote_fields(
     entry: RemoteSessionEntry,
     descriptor: dict[str, Any],
     datasets: str | list[str],
+    retain_open_handles: bool = False,
 ):
     """Read remote fields using the warmed filesystem and dataset path(s)."""
     session = entry.session
@@ -442,11 +453,15 @@ def _read_remote_fields(
         datasets=datasets,
     )
 
-    return session.read_fields(
+    fields = session.read_fields(
         descriptor=descriptor,
         datasets=normalized_datasets,
         reader=cf.read,
+        retain_open_handles=retain_open_handles,
     )
+    entry.field_refs = [ref for ref in entry.field_refs if ref() is not None]
+    entry.field_refs.extend(weakref.ref(field) for field in fields)
+    return fields
 
 
 def _normalize_remote_datasets_for_cf_read(
@@ -904,6 +919,7 @@ def _handle_control_task(task_kind: str, task_payload: dict[str, Any] | None) ->
             entry=entry,
             descriptor=descriptor,
             datasets=datasets,
+            retain_open_handles=append,
         )
 
         worker_globals["_cfview_file_path"] = uri

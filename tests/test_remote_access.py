@@ -202,6 +202,35 @@ def test_s3_handle_retains_escaped_remote_uri_and_closes() -> None:
     assert handle.closed
 
 
+def test_appended_read_failure_does_not_close_existing_handle() -> None:
+    from io import BytesIO
+
+    handles = []
+
+    def open_handle(_path, _mode):
+        handle = BytesIO(b"data")
+        handles.append(handle)
+        return handle
+
+    session = RemoteAccessSession(SimpleNamespace(open=open_handle))
+    try:
+        session.read_fields(descriptor={"protocol": "s3"}, datasets="bucket/one.nc", reader=lambda source: [])
+
+        def fail(_source):
+            raise ValueError("read failed")
+
+        with pytest.raises(ValueError, match="read failed"):
+            session.read_fields(
+                descriptor={"protocol": "s3"}, datasets="bucket/two.nc", reader=fail,
+                retain_open_handles=True,
+            )
+        assert not handles[0].closed
+        assert handles[1].closed
+    finally:
+        session.close()
+    assert handles[0].closed
+
+
 @pytest.mark.parametrize("cached", [False, True], ids=["cold", "warm"])
 def test_s3_cfa_file_opens_with_cold_or_cached_handle(tmp_path, cached) -> None:
     import cf

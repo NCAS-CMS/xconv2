@@ -14,6 +14,7 @@ class _DummyWindow:
     def __init__(self) -> None:
         self.base_window_title = "xconv2"
         self.calls: list[tuple[str, object]] = []
+        self._loaded_file_paths: list[str] = []
 
     def _set_file_open_mode(self, mode: str) -> None:
         self.calls.append(("set_mode", mode))
@@ -33,6 +34,22 @@ class _DummyWindow:
     def on_files_selected(self, paths: list[str]) -> None:
         self.calls.append(("open_many", paths))
 
+    def _open_uri_entry(self, uri: str, *, from_uri_dialog: bool) -> None:
+        self.calls.append(("open_uri", uri))
+
+    def _open_remote_uri_sync(self, uri: str, *, timeout_ms: int | None = 15000) -> bool:
+        self.calls.append(("open_remote", uri))
+        self._loaded_file_paths.append(uri)
+        return True
+
+    def _load_local_source_sync(
+        self, path: str, *, append: bool, timeout_ms: int | None = 15000,
+    ) -> None:
+        self.calls.append(("open_local", (path, append)))
+
+    def _refresh_open_files_menu(self) -> None:
+        pass
+
 
 def test_launch_paths_from_argv_expands_user_home() -> None:
     paths = _launch_paths_from_argv(["~/demo.nc", "./a.nc"])
@@ -40,6 +57,43 @@ def test_launch_paths_from_argv_expands_user_home() -> None:
     assert paths[0].startswith("/")
     assert paths[0].endswith("demo.nc")
     assert paths[1] == "a.nc"
+
+
+@pytest.mark.parametrize("uri", [
+    "https://s3.echo.stfc.ac.uk/bucket/file.nc",
+    "s3://bucket/file.nc",
+    "ssh://example.org/path/file.nc",
+])
+def test_cli_preserves_and_opens_remote_uri(uri: str) -> None:
+    window = _DummyWindow()
+    paths = _launch_paths_from_argv([uri])
+    assert paths == [uri]
+    _open_paths_from_cli(window, paths)
+    assert window.calls == [("open_uri", uri)]
+
+
+def test_cli_opens_mixed_sources_in_order() -> None:
+    window = _DummyWindow()
+    inputs = ["./one.nc", "https://example.org/bucket/file.nc", "s3://bucket/two.nc", "./three.nc"]
+    _open_paths_from_cli(window, _launch_paths_from_argv(inputs))
+    assert window.calls == [
+        ("set_mode", "multi"),
+        ("open_local", ("one.nc", False)),
+        ("record_recent", "one.nc"),
+        ("set_window_title", "xconv2: 1 files"),
+        ("open_remote", inputs[1]),
+        ("open_remote", inputs[2]),
+        ("open_local", ("three.nc", True)),
+        ("record_recent", "three.nc"),
+        ("set_window_title", "xconv2: 4 files"),
+    ]
+
+
+def test_cli_stops_remaining_sources_when_remote_selection_is_cancelled(monkeypatch) -> None:
+    window = _DummyWindow()
+    monkeypatch.setattr(window, "_open_remote_uri_sync", lambda *_args, **_kwargs: False)
+    _open_paths_from_cli(window, ["https://example.org/file.nc", "local.nc"])
+    assert window.calls == [("set_mode", "multi")]
 
 
 @pytest.mark.parametrize(
